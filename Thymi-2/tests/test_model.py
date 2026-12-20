@@ -75,7 +75,46 @@ def test_model_all():
         assert torch.isfinite(p.grad).all(), f"{name} 梯度出现 NaN/Inf"
     print("✅ 5. checkpoint_stride=2 + 分块 CE 反向传播全员有梯度且无 NaN")
 
+def test_generate():
+    torch.manual_seed(0)
+    cfg = ModelConfig(
+        dim=128, n_layers=4, n_heads=4, n_kv_heads=2,
+        vocab_size=512, max_seq_len=32,
+    )
+    model = ThymiModel(cfg).eval()
+    prompt = torch.randint(0, cfg.vocab_size, (1, 5))
+
+    out_cached = model.generate(prompt, max_new_tokens=6, temperature=0.0)
+    seq_naive = prompt.clone()
+    for _ in range(6):
+        logits, _, _ = model(seq_naive, use_cache=False)
+        nxt = torch.argmax(logits[:, -1, :], dim=-1, keepdim=True)
+        seq_naive = torch.cat([seq_naive, nxt], dim=1)
+    assert torch.equal(out_cached, seq_naive), f"KV Cache 生成结果不一致: {out_cached} vs {seq_naive}"
+    print("✅ 6. generate() KV Cache 贪心生成与无 Cache 全文重算逐字一致")
+
+    out_sample = model.generate(
+        prompt, max_new_tokens=6, temperature=0.8, top_k=20, top_p=0.9, repetition_penalty=1.2
+    )
+    assert out_sample.shape == (1, 11)
+    print("✅ 7. generate() Top-k + Top-p + 重复惩罚采样跑通")
+
+    think_end_id = 500
+    out_think = model.generate(
+        prompt, max_new_tokens=8, temperature=0.0,
+        think_end_id=think_end_id, max_think_tokens=4,
+    )
+    new_toks = out_think[0, 5:].tolist()
+    assert think_end_id in new_toks[:4], f"思考预算没刹住车！新生成的词: {new_toks}"
+    print(f"✅ 8. 思考预算硬刹车生效！前 4 个新词内强行闭合 </think>({think_end_id}): {new_toks}")
+
+    fake_eos = int(out_cached[0, 5].item())
+    out_eos = model.generate(prompt, max_new_tokens=10, temperature=0.0, eos_token_id=fake_eos)
+    assert out_eos.shape == (1, 6), f"没有在 EOS 提前停机！实际长度={out_eos.shape[1]}"
+    print(f"✅ 9. EOS({fake_eos}) 提前停机生效！请求 10 词，吐出 2 词立刻收工！")
+
 
 if __name__ == "__main__":
     test_full_param_count()
     test_model_all()
+    test_generate()
