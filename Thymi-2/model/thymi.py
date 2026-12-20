@@ -245,3 +245,80 @@ class ThymiModel(nn.Module):
 
     def count_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
+
+    @torch.no_grad()
+    def generate(
+        self, 
+        idx: torch.Tensor, 
+        max_new_tokens: int, 
+        temperature: float = 1.0, 
+        top_k: Optional[int] = None, 
+        top_p: Optional[float] = None, 
+        repetition_penalty: float = 1.0, 
+        eos_token_id: Optional[int] = None, 
+        think_end_id: Optional[int] = None, 
+        max_think_tokens: Optional[int] = None,
+    ) -> torch.Tensor:
+
+        B = idx.size(0)
+        past_kvs = None
+        idx_next = idx
+        finished = torch.zeros(B, dtype=torch.bool, device=idx.device)
+        thinking_done = torch.zeros(B, dtype=torch.bool, device=idx.device)
+
+        for step in range(max_new_tokens):
+            if past_kvs is None:
+                inp = idx[:, -self.config.max_seq_len:]
+            else:
+                if past_kvs[0][0].size(2) >= self.config.max_seq_len: break
+                inp = idx_next
+
+            logits, _, past_kvs = self(inp, past_kvs=past_kvs, use_cache=True)
+            logits = logits[:, -1, :].float()
+
+            if repetition_penalty != 1.0:
+                for b in range(idx.size(0)):
+                    seen = torch.unique(idx[b])
+                    score = logits[b, seen]
+                    logits[b, seen] = torch.where(
+                        score < 0, 
+                        score * repetition_penalty, 
+                        score / repetition_penalty, 
+                    )
+
+            if temperature <= 0.0:
+                idx_next = torch.argmax(logits, dim=-1, keepdim=True)
+            else:
+                logits = logits / temperature
+                if top_k is not None:
+                    k = min(top_k, logits.size(-1))
+                    v, _ = torch.topk(logits, k)
+                    logits = logits.masked_fill(logits < v[:, [-1]], float("-inf"))
+                if top_p is not None and 0.0 < top_p < 1.0:
+                    sorted_logits, sorted_indices = torch.sort(logits, descending=True)
+                    cum_probs = torch.cumsum(F.softmax(sorted_logits, dim=-1), dim=-1)
+                    remove_mask = cum_probs > top_p
+                    remove_mask[..., 1:] = remove_mask[..., :-1].clone()
+                    remove_mask[..., 0] = False
+                    indices_to_remove = remove_mask.scatter(1, sorted_indices, remove_mask)
+                    logits = logits.masked_fill(indices_to_remove, float("-inf"))
+                probs = F.softmax(logits, dim=-1)
+                idx_next = torch.multinomial(probs, num_samples=1)
+
+            if think_end_id is not None and max_think_tokens is not None:
+                force_close = (~thinking_done) & (step == max_think_tokens - 1)
+                if force_close.any():
+                    idx_next = torch.where(
+                        force_close.unsqueeze(-1), 
+                        torch.full_like(idx_next, think_end_id), 
+                        idx_next, 
+                    )
+                thinking_done = thinking_done | (idx_next.squeeze(-1) == think_end_id)
+
+            idx = torch.cat([idx, idx_next], dim=1)
+            if eos_token_id is not None:
+                finished = finished | (idx_next.squeeze(-1) == eos_token_id)
+                if finished.all():
+                    break
+
+        return idx
