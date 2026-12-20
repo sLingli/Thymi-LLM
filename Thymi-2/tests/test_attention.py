@@ -13,8 +13,9 @@ def test_attention():
     cos, sin = precompute_rope(rotary_dim=rotary_dim, max_seq_len=cfg.max_seq_len, theta=cfg.rope_theta)
 
     # ---- 1. 形状 & bf16 精度不偷变 ----
+    attn_bf16 = Attention(cfg).eval().to(torch.bfloat16)
     x_bf16 = torch.randn(2, 12, cfg.dim, dtype=torch.bfloat16)
-    out_bf16, kv = attn(x_bf16, (cos[:12], sin[:12]), past_kv=None, use_cache=False)
+    out_bf16, kv = attn_bf16(x_bf16, (cos[:12], sin[:12]), past_kv=None, use_cache=False)
     assert out_bf16.shape == x_bf16.shape
     assert out_bf16.dtype == torch.bfloat16, f"精度偷变了: {out_bf16.dtype}"
     assert kv is None
