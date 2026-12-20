@@ -138,3 +138,49 @@ $$\text{每步有效 Tokens} = \text{batch\_size} \times \text{accumulation\_ste
 
 1. **`Partial RoPE` 在极短句/强局部序任务上的权衡**：如果旋转维度缩得过小（比如只留 8 维），模型分辨近距离细微词序的能力会变弱；经验上保留 **50%（32 维，16 对表针）** 或 **25%（大 `head_dim=256` 时的 64 维）** 是黄金甜点，咱们的 `head_dim=64` 选 `0.5`（32 维）刚好够稳。
 2. **⚠️ 跨派别权重不直接互通（奇偶派 vs 前后劈半派）**：虽然两种 RoPE 数学上等价（只是隐维排列顺序不同），但如果拿“奇偶派”训出来的 `wq/wk` 权重硬塞进“前后劈半派”代码里直接跑推理会乱套，必须按对应维度置换矩阵重排——`Thymi-2` 从头自训且对齐 HF 劈半派，不存在转换负担，记住这个区别就行。
+
+
+---
+
+2026/12/20
+### 7. 二代 `Attention` vs 一代 `Attention`：五大跃迁、工程暗坑与优缺点详解
+
+对比代码：
+- **一代**（[`FirstLLM/model/llama.py:240-327`](file:///c:/Users/DELL/Desktop/LLM/FirstLLM/model/llama.py#L240-L327)）：手写 Eager GQA + `repeat_kv` 显式拷贝 + 无 `QK-Norm` + 无门控 + 无 `KV Cache`。
+- **二代**（[`Thymi-2/model/thymi.py:53-117`](file:///c:/Users/DELL/Desktop/LLM/Thymi-2/model/thymi.py#L53-L117)）：**原生 `SDPA FlashAttention`（`enable_gqa`）+ 逐头零中心 `QK-Norm` + `Partial RoPE` + Qwen3.8/Kimi-K3 同款 `Gated Attention` + 压缩态 `KV Cache`**。
+
+#### 核心区别总览
+
+| 对比维度 | 一代 `Attention`（手写教学版） | 二代 `Attention`（`Thymi-2` 现代融合版） |
+|---|---|---|
+| **① 注意力计算内核** | 手写 15 行 `q@k.T / sqrt + mask → softmax → @v`，显式物化 `(B, H, T, T)` 巨型矩阵（显存 $O(T^2)$，14 层在 L4 吃掉 >10GB 激活、MFU 压到 `5.9%`） | PyTorch 原生 **`F.scaled_dot_product_attention`**，底层自动走 FlashAttention（SRAM 分块 Tiling + Online Softmax + 反向重算，显存降至 **$O(T)$**，免去预分配 `mask`） |
+| **② GQA 头对齐方式** | 调用 `repeat_kv` 把 `4` 头复制展开成 `12` 头再算，多占显存与带宽 | 直接传 **`enable_gqa=(n_rep > 1)`**，内核原生分组寻址零拷贝直算，彻底删掉 `repeat_kv` |
+| **③ 深层数值稳压** | 无 `QK-Norm`，仅靠进子层前的 Pre-Norm，学习率一高容易点积平方级爆炸 | 在拆头后、RoPE 前加逐头零中心 **`q_norm / k_norm`**（只规范 Q/K，不动 V 保留特征幅值自由度） |
+| **④ 输出门控（前沿融合）** | 无门控，注意力结果直接过 `wo` | 融合 Qwen3.8 / Kimi-K3 同款 **`Gated Attention`**（2025 NeurIPS 最佳论文）：`q_proj` 宽度 `× 2` 劈出 `gate`，出口乘 `torch.sigmoid(gate)`，消灭 Attention Sink 与离群大激活 |
+| **⑤ 推理加速缓存** | 无 `KV Cache`，每吐 1 个新词重算全部历史 $T$ 个词，计算量 $O(T)$ | 实装 **`KV Cache`**，缓存 `n_kv_heads=4` 压缩态（比 12 头省 **3×** 缓存显存），Decode 计算量暴降至 **$O(1)$** |
+
+---
+
+#### 二代亲手踩过/避开的 4 个黄金工程暗坑（最值钱复盘！）
+
+1. **`KV Cache` + `is_causal=True` 的左上角对齐陷阱**：
+   - PyTorch `SDPA` 的 `is_causal=True` 永远把下三角对齐在矩阵**左上角**；
+   - 训练/首步 Prefill（`past_kv is None` 且 `T_q > 1`）可以开 `is_causal=True`；但 Decode 步（有 `past_kv` 且 `T_q == 1`）如果还开 `is_causal=True`，会把历史中第 2 个到最后一个词**全部遮成 `-inf`**！
+   - 解法：`is_causal = (past_kv is None) and (T_q > 1)`（Decode 传 `False`，让最新 1 词看见全部历史）。
+2. **抄 HuggingFace Qwen 源码漏写 `.transpose(1, 2)` 的隐形乱码坑**：
+   - Qwen 源码第 807 行直接 `attn_output.reshape(*input_shape, -1)`，是因为 HF 的 `attention_interface` 内部已经偷偷转过轴；
+   - 原生 PyTorch `SDPA` 返回的依然是 **`(B, H, T, Dh)`**！若不先执行 **`.transpose(1, 2).contiguous()`** 再 `reshape`，会把“头维”和“时间维”拧成一团乱码，而且程序**完全不报错**！
+3. **`KV Cache` 必须存盘在 `k_norm + RoPE` 之后**：
+   - 把旋转完位置的 `key_states` 和 `value_states` 存进 `past_kv`，每个历史词的位置编码就永久锁死在它的真实下标上，续推新词绝不重复旋转。
+4. **命名错位与 `@dataclass` 类型标注坑**：
+   - HuggingFace 的 `hidden_size` 对应自研代码的 `config.dim`（`768`），千万别错写成 `config.hidden_dim`（FFN 的 `2048`）；
+   - 在 `@dataclass` 里写配置字段必须带类型标注（`attention_bias: bool = False`），漏写 `: bool` 会退化成类变量，导致 `asdict()` 存盘丢失字段。
+
+---
+
+#### 客观优缺点与后续注意点
+
+- **优势**：长上下文 `2048` 显存从爆卡变轻松、A100/L4 吞吐有望大幅甩开一代 `MFU 5.9%~9.1%`、训练更抗尖刺且支持高速 `KV Cache` 生成（支撑二代 `<think>` 思考草稿）。
+- **代价与边界**：
+  1. **`Gated Attention` 参数开销**：`q_proj` 输出翻倍使每层多 `dim × dim` 参数（14 层合计多 **`+8.26M`** 参数，模型总规模由 `112.68M` 增至 **`~120.94M`**），用约 7% 的参数换取消除 Attention Sink 与更稳的表达；
+  2. **多词块续接边界（`past_kv is not None and T_q > 1`）**：当前 `is_causal = (past_kv is None) and (T_q > 1)` 完美覆盖“完整训练 / 完整 Prefill / 单词 Decode”三种主流场景；如果未来做多轮对话增量 Prefill（已有 `past_kv` 且一次喂入多词 `T_q > 1`），需补 3 行显式构造带 `T_past` 偏移的下三角布尔 `attn_mask`。

@@ -17,6 +17,7 @@ class ModelConfig:
     use_qk_norm: bool = True
     residual_scale: bool = True
     tie_word_embeddings: bool = True
+    attention_bias: bool = False
     checkpoint_stride: int = 0
     rope_theta: float = 100000.0
     partial_rotary_factor: float = 0.5
