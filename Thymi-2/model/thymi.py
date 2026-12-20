@@ -4,6 +4,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from typing import Optional, Tuple
 from config.thymi_config import ModelConfig
+from torch.utils.checkpoint import checkpoint
 
 class Thymi_RMSNorm(nn.Module):
     def __init__(self, dim: int, eps: float = 1e-6):
@@ -144,3 +145,103 @@ class DecoderLayer(nn.Module):
         h = x + attn_out
         out = h + self.ffn(self.ffn_norm(h))
         return out, new_kv
+
+#ThymiModel
+
+class ThymiModel(nn.Module):
+
+    def __init__(self, config: ModelConfig):
+        super().__init__()
+        self.config = config
+
+        self.tok_embeddings = nn.Embedding(config.vocab_size, config.dim)
+        self.dropout = nn.Dropout(config.dropout)
+        self.layers = nn.ModuleList([DecoderLayer(config) for _ in range(config.n_layers)])
+        self.norm = Thymi_RMSNorm(config.dim, config.norm_eps)
+        self.lm_head = nn.Linear(config.dim, config.vocab_size, bias=False)
+
+        rotary_dim = int(config.head_dim * config.partial_rotary_factor)
+        cos, sin = precompute_rope(rotary_dim, config.max_seq_len, config.rope_theta)
+        self.register_buffer("cos", cos, persistent=False)
+        self.register_buffer("sin", sin, persistent=False)
+
+        self.apply(self._init_weights)
+        if config.residual_scale:
+            std = 0.02 / math.sqrt(2 * config.n_layers)
+            for layer in self.layers:
+                nn.init.normal_(layer.attention.o_proj.weight, mean=0.0, std=std)
+                nn.init.normal_(layer.ffn.down_proj.weight, mean=0.0, std=std)
+        if config.tie_word_embeddings:
+            self.lm_head.weight = self.tok_embeddings.weight
+
+    def _init_weights(self, module):
+        if isinstance(module, nn.Linear):
+            nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            if module.bias is not None:
+                nn.init.zeros_(module.bias)
+        elif isinstance(module, nn.Embedding):
+            nn.init.normal_(module.weight, mean=0.0, std=0.02)
+        elif isinstance(module, Thymi_RMSNorm):
+            nn.init.zeros_(module.weight)
+
+    def forward(self, tokens, targets=None, loss_mask=None, past_kvs=None, use_cache=False):
+
+        B, T = tokens.shape
+        h = self.dropout(self.tok_embeddings(tokens))
+
+        start_pos = past_kvs[0][0].size(2) if past_kvs is not None else 0
+        pos_emb = (self.cos[start_pos : start_pos + T], self.sin[start_pos : start_pos + T])
+
+        new_kvs = [] if use_cache else None
+        for i, layer in enumerate(self.layers):
+            past_kv = past_kvs[i] if past_kvs is not None else None
+            use_ckpt = (
+                self.training
+                and not use_cache
+                and self.config.checkpoint_stride > 0
+                and (i % self.config.checkpoint_stride == 0)
+                        )
+            if use_ckpt:
+                h, new_kv = checkpoint(layer, h, pos_emb, past_kv, use_cache, use_reentrant=False)
+            else:
+                h, new_kv = layer(h, pos_emb, past_kv=past_kv, use_cache=use_cache)
+            if use_cache:
+                new_kvs.append(new_kv)
+        h = self.norm(h)
+        if targets is not None:
+            loss = self._chunked_cross_entropy(h, targets, loss_mask)
+            return None, loss, new_kvs
+        else:
+            logits = self.lm_head(h)
+            return logits, None, new_kvs
+
+    def _chunked_cross_entropy(
+        self, h: torch.Tensor, targets: torch.Tensor, loss_mask=None, chunk_size: int = 1024
+    ) -> torch.Tensor:
+        h_flat = h.reshape(-1, h.size(-1))       # (N, D)
+        t_flat = targets.reshape(-1)             # (N,)
+        m_flat = loss_mask.reshape(-1).float() if loss_mask is not None else None
+
+        def _chunk_loss(h_c, t_c, m_c):
+            logits_c = self.lm_head(h_c)    
+            loss_c = F.cross_entropy(logits_c.float(), t_c, reduction="none")
+            return (loss_c * m_c).sum() if m_c is not None else loss_c.sum()
+
+        total_loss = h.new_zeros((), dtype=torch.float32)
+        N = h_flat.size(0)
+        for start in range(0, N, chunk_size):
+            end = min(start + chunk_size, N)
+            h_c = h_flat[start:end]
+            t_c = t_flat[start:end]
+            m_c = m_flat[start:end] if m_flat is not None else None
+            if self.training:
+                chunk_sum = checkpoint(_chunk_loss, h_c, t_c, m_c, use_reentrant=False)
+            else:
+                chunk_sum = _chunk_loss(h_c, t_c, m_c)
+            total_loss = total_loss + chunk_sum
+
+        denom = m_flat.sum().clamp(min=1.0) if m_flat is not None else float(N)
+        return total_loss / denom
+
+    def count_parameters(self) -> int:
+        return sum(p.numel() for p in self.parameters() if p.requires_grad)
