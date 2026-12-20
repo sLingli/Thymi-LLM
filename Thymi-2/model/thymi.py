@@ -119,13 +119,28 @@ class Attention(nn.Module):
 #FFN
 
 class Thymi_MLP(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config:ModelConfig):
         super().__init__()
         self.gate_up_proj = nn.Linear(config.dim, config.hidden_dim * 2, bias=False)
-        self.down_proj = nn.Linear(config.dim, bias=False)
+        self.down_proj = nn.Linear(config.hidden_dim, config.dim, bias=False)
 
     def forward(self, x):
         gate, up = self.gate_up_proj(x).chunk(2, dim=-1)
         return self.down_proj(F.silu(gate) * up)
 
+#Decoder Layer
 
+class DecoderLayer(nn.Module):
+
+    def __init__(self, config:ModelConfig):
+        super().__init__()
+        self.attn_norm = Thymi_RMSNorm(config.dim, config.norm_eps)
+        self.attention = Attention(config)
+        self.ffn_norm = Thymi_RMSNorm(config.dim, config.norm_eps)
+        self.ffn = Thymi_MLP(config)
+
+    def forward(self, x, position_embeddings, past_kv = None, use_cache = False):
+        attn_out, new_kv = self.attention(self.attn_norm(x), position_embeddings, past_kv=past_kv, use_cache=use_cache)
+        h = x + attn_out
+        out = h + self.ffn(self.ffn_norm(h))
+        return out, new_kv
