@@ -186,33 +186,44 @@ $$\text{每步有效 Tokens} = \text{batch\_size} \times \text{accumulation\_ste
   2. **多词块续接边界（`past_kv is not None and T_q > 1`）**：当前 `is_causal = (past_kv is None) and (T_q > 1)` 完美覆盖“完整训练 / 完整 Prefill / 单词 Decode”三种主流场景；如果未来做多轮对话增量 Prefill（已有 `past_kv` 且一次喂入多词 `T_q > 1`），需补 3 行显式构造带 `T_past` 偏移的下三角布尔 `attn_mask`。
 
 ---
-Analyzed thymi.py:L1-247
 
+### 8. 二代总装：`Thymi_MLP` / `DecoderLayer` / `ThymiModel` / `generate()` 全景复盘（vs 一代）
 
-### 一、第一块空：`self.apply(self._init_weights)` 到底在干嘛？
+对比代码：
+- **一代**（[`FirstLLM/model/llama.py:334-578`](file:///c:/Users/DELL/Desktop/LLM/FirstLLM/model/llama.py#L334-L578)）：三矩阵拆开 SwiGLU + 默认 PyTorch 初始化 + 全量 FP32 Logits 交叉熵 + 无缓存 $O(T^2)$ `generate()`。
+- **二代**（[`Thymi-2/model/thymi.py:122-324`](file:///c:/Users/DELL/Desktop/LLM/Thymi-2/model/thymi.py#L122-L324)）：融合 `gate_up_proj` SwiGLU + `0.02` 规范初始化与残差缩放 + `checkpoint_stride` 选择性重算 + 分块真·省显存交叉熵 + 带 `KV Cache` / `Top-p` / `<think>` 思考预算刹车的现代推理引擎。
 
-你可以把它想成：**模型刚出厂、训练第 0 步之前的一次“集体洗牌”**。
+#### 核心区别总览
 
-#### 1. 为什么要给权重重新初始化，不能直接用 PyTorch 默认的吗？
-刚建好的 `ThymiModel` 里有 **1.2 亿个数字**，如果全放着不管：
-- **全设成 0 行不行？** 不行！12 个注意力头如果全从 0 起步，算出的结果一模一样、梯度一模一样，永远学不出分工（对称性破缺失败）。
-- **直接用 PyTorch 默认随机数行不行？** 会踩大坑！PyTorch 的 `nn.Embedding` 默认用标准差 `std = 1.0` 的大随机数，而你又做了**权重共享**（`lm_head` 复用词表权重）。`std = 1.0` 太大了，第 0 步算出来的预测分数会直接飙到几十，Loss 刚起步就冲上 `30+`（本来 32,000 词瞎猜应该稳定在 $\ln(32000) \approx 10.37$）。
+| 对比维度 | 一代 `MiniLLaMA`（100.39M） | 二代 `ThymiModel`（**120.94M**，精确 `120,937,984`） |
+|---|---|---|
+| **① FFN（SwiGLU）** | `w1 / w3 / w2` 三个独立矩阵 | `gate_proj` + `up_proj` 融合为 **`gate_up_proj (D → 2H)`** + `.chunk(2)`，参数零增加但少一次矩阵乘启动、更吃满 Tensor Core |
+| **② DecoderLayer** | 需透传上三角 `mask`，`Attention` 返回单张量 | 删除 `mask` buffer；先拆包 **`attn_out, new_kv = self.attention(...)`** 再残差相加，把 `new_kv` 传给整机 |
+| **③ 权重初始化** | 未手写，直接用 PyTorch 默认（`Embedding std=1.0` 偏大） | **`_init_weights`** 统一 `normal(0, 0.02)` + 零中心 Norm 归零 + **`residual_scale`** 单独把 `o_proj / down_proj` 缩至 $\frac{0.02}{\sqrt{2L}}$ |
+| **④ 出口交叉熵显存** | 全量 `lm_head(h)` 物化巨型 FP32 Logits（一代 L4 撞 `1000 MiB` OOM） | **`_chunked_cross_entropy`** 每 1024 token 分块 + `checkpoint` 释放临时 logits，出口显存峰值降 **97%**（~4.2 GB → ~128 MB），数学完全等价 |
+| **⑤ 显存重算机制** | 无（全量保存 14 层中间激活） | **`checkpoint_stride`** 选择性梯度检查点（`0` 关 / `1` 全重算 / `2` 隔层重算） |
+| **⑥ 推理 `generate()`** | 每步重算全文 $O(T)$；只有 `temp / top_k / rep_penalty`；无停机与思考控制 | **Prefill + Decode 两阶段 `KV Cache`**（$O(1)$）+ **`Top-p` 核采样** + `temp<=0` 贪心 + **`eos_token_id` 提前停机** + **`max_think_tokens` 硬刹车注入 `</think>`** |
 
-所以从 GPT-2 到 LLaMA 再到 Qwen，工业界统一了一条规矩：**训练前把所有权重统一洗成“均值为 0、标准差只有 `0.02`”的小正态随机数**——既打破了全 0 对称，又足够温和，第 0 步 Loss 稳稳贴在 `10.37` 起跑。
-
-#### 2. `self.apply(self._init_weights)` 这行代码是怎么跑起来的？
-`self.apply(函数)` 是 PyTorch `nn.Module` 自带的**“自动巡检员”**：
-- 你不用自己手写 5 层嵌套 `for` 循环去翻每一层里的 `q_proj`、`k_proj`、`down_proj`、`q_norm`……
-- 只要调一句 `self.apply(self._init_weights)`，PyTorch 会自动钻进 `ThymiModel` 里的**每一个子模块**，每遇到一个，就把它当参数 `module` 传进 `_init_weights(self, module)` 里检查一遍：
-  - `isinstance(module, nn.Linear)` → “哦，你是个线性层！权重全刷成 `normal(0, 0.02)`，有 bias 就清零。”
-  - `isinstance(module, nn.Embedding)` → “哦，你是个词表！权重也刷成 `normal(0, 0.02)`。”
-  - `isinstance(module, Thymi_RMSNorm)` → “哦，你是我手写的零中心归一化！权重必须刷成**全 `0`**（因为你前向算的是 `1.0 + weight`，全 `0` 才等于乘 `1.0`）！”
+> **开源 FFN 三流派调研备忘**：Qwen3.8 用纯正 SwiGLU；GLM-5.3 与 DeepSeek-V4.1 为防 FP8/FP4 量化溢出加了 `clamp(limit)` 硬限幅；Kimi-K3 创新了光滑可导软封顶 `SiTU-GLU`（$\beta \tanh(g/\beta)\sigma(g)\cdot u$）。`Thymi-2` 跑 BF16 120M 选用最稳、零额外超参的**融合 `gate_up_proj` SwiGLU**。
 
 ---
 
-### 二、第二块空：`if config.residual_scale:` 为什么要单独缩小 `o_proj` 和 `down_proj`？
+#### 8.1 第一块硬核原理：`self.apply(self._init_weights)` 到底在干嘛？
 
-画一张残差主干道的图，你一眼就明白了：
+可以把它想成：**模型刚出厂、训练第 0 步之前的一次“集体洗牌”**。
+
+1. **为什么不能全 0，也不能裸用 PyTorch 默认随机？**
+   - **全设 0**：12 个头算出的结果与梯度永远一模一样，彻底学不出分工（对称性破缺失败）。
+   - **PyTorch 默认**：`nn.Embedding` 默认 `std = 1.0` 太大，配合权重共享（`lm_head` 复用词表），第 0 步 logits 会直接飙到几十，Loss 开局炸上 `30+`（正常 32,000 词瞎猜应贴在 $\ln(32000) \approx 10.37$）。
+   - 工业界统一标准：**统一洗成均值 `0`、标准差 `0.02` 的小正态随机数**（单测 `V=512` 实测第 0 步初始 Loss = **`6.2588`**，精准贴合理论基准 $\ln(512) = \mathbf{6.2383}$！）。
+2. **`self.apply(self._init_weights)` 怎么工作？**
+   - `self.apply(fn)` 是 PyTorch 自带的**递归巡检员**，自动钻进每一层把每个子模块传进 `_init_weights(module)`：
+     - `nn.Linear` / `nn.Embedding` → `normal_(weight, 0, 0.02)`（有 bias 则 `zeros_`）；
+     - `Thymi_RMSNorm` → 零中心必须 **`zeros_(weight)`**（保证 `1.0 + weight == 1.0`）。
+
+---
+
+#### 8.2 第二块硬核原理：`residual_scale` 为什么要单独缩小 `o_proj` 和 `down_proj`？
 
 ```
 词向量 x ──(+)──► (+)──► (+)──► ... ──(+)──► 最终输出
@@ -221,24 +232,40 @@ Analyzed thymi.py:L1-247
          (o_proj)(down) (o_proj)     (down)
 ```
 
-- 你的模型有 14 层，每层有 2 次残差加法（`x + attn_out` 和 `h + ffn_out`），一共往主干道里“倒了 **28 桶水**”。
-- **每一桶水的出水口**，正是 Attention 最后的 **`o_proj`** 和 FFN 最后的 **`down_proj`**！
-- 概率论里有个基本性质：把 28 个独立随机波动加在一起，**总方差会直接叠加成 28 倍**（数值振幅放大 $\sqrt{28} \approx 5.3$ 倍）。模型越深（比如堆到 32 层、80 层），流到后面数字就越滚越大，一开训就炸梯度。
-
-**解决办法（GPT-2 论文发明的经典招数）**：
-在 `self.apply` 给所有层刷完 `std = 0.02` 之后，**唯独把这 28 个“出水口”的权重标准差再除以 $\sqrt{2L}$**：
-$$\text{std} = \frac{0.02}{\sqrt{2 \times 14}} \approx 0.00378$$
-这样每桶水的方差缩小到原来的 $\frac{1}{28}$，倒完 28 桶：$28 \times \frac{1}{28} = 1$！
-**结果**：不管模型是 6 层、14 层还是 64 层，信号从第 1 层流到最后一层，幅度稳如泰山。
-
-> **顺便看懂紧挨着的下一行 `tie_word_embeddings`**：
-> 为什么权重共享 `self.lm_head.weight = self.tok_embeddings.weight` 要写在初始化**后面**？因为这一行只是让两个名字指向内存里的**同一块张量**，先初始化完再把它们绑到一起，逻辑最干净，不会把同一块权重洗两遍。
+- 14 层 × 每层 2 次残差相加 = 往主干河道里倒了 **28 桶水**，出水口正是每层的 **`o_proj`** 和 **`down_proj`**。
+- 28 个独立随机波动累加，总方差会叠加成 **28 倍**（振幅放大 $\sqrt{28} \approx 5.3$ 倍），层数越深越容易一开训就炸梯度。
+- **GPT-2 经典解法**：在 `self.apply` 之后，单独把这 28 个出水口的标准差覆写为：
+  $$\text{std} = \frac{0.02}{\sqrt{2 \times L}} = \frac{0.02}{\sqrt{28}} \approx 0.00378$$
+  每桶水方差缩为 $\frac{1}{28}$，倒完 28 桶：$28 \times \frac{1}{28} = 1$，从第 1 层到第 14 层信号幅度稳如泰山。
+- **初始化顺序铁律**：先 `self.apply(_init_weights)` → 再 `residual_scale` 覆写 `o_proj / down_proj` → 最后 `tie_word_embeddings`（让 `lm_head.weight` 指向 `tok_embeddings.weight` 同一块内存，避免把共享权重刷两遍）。
+- *(Mypy 工程小贴士：遍历 `nn.ModuleList` 时 Mypy 只认出基类 `nn.Module`，加一句 `assert isinstance(layer, DecoderLayer)` 既消红线又多一层断言。)*
 
 ---
 
-### 三、顺带两句话捅破另外两个“看着吓人”的新词
-免得你觉得文件里还有黑盒：
-- **`checkpoint(layer, ...)`（选择性梯度检查点）**：普通训练要把 14 层前向算出来的中间草稿全留在显存里等反向传播用；包上 `checkpoint` 的那一层**前向算完就把草稿扔了省显存，反向传播需要时再临时重算一遍**（少花一点算力，省下大半显存）。
-- **`_chunked_cross_entropy`（分块算 Loss）**：`8 × 2048 = 16,384` 个词一口气乘 `lm_head` 投到 `32,000` 词表，光这一步就要吃 **2~4 GB** 显存；我们把它切成 16 小块（每次只算 1024 个词），每块算完 Loss 标量立刻把 `(1024, 32000)` 扔掉，**算出的 Loss 跟不分块一模一样，但显存峰值直降 97%**！
+#### 8.3 显存压榨双剑客：`checkpoint_stride` 与 `_chunked_cross_entropy`
+
+- **`checkpoint(layer, ..., use_reentrant=False)`（选择性梯度检查点）**：前向算完就把该层中间激活扔掉省显存，反向传播用到它时再临时重算一遍；`checkpoint_stride=2` 可隔层重算，用少量算力换大半显存。
+- **`_chunked_cross_entropy`（真·省显存分块交叉熵）**：
+  - `8 × 2048 = 16,384` 个词一口气乘 `lm_head` 投到 `32,000` 词表，光 logits + 梯度峰值高达 **~4.2 GB**；
+  - 切成每次 1024 个词逐块进 `lm_head` + `F.cross_entropy`，**并且训练时每块必须包 `checkpoint`**（否则 autograd 会把 16 块的 `logits_chunk` 全攒在显存里直到 backward，等于白切！）；
+  - 包上 `checkpoint` 后，显存里永远只活 1 块 `(1024, 32000)` ≈ **128 MB**，数学结果与全量 CE 精确一致（单测 `chunk=7` 除不尽尾巴场景误差 `< 1e-5`）。
 
 ---
+
+#### 8.4 `generate()` 现代推理引擎：流水线顺序与踩坑收获
+
+1. **为什么流水线顺序不能乱？**
+   - **`Prefill / Decode` 分流 + `.float()`**：第 0 步喂全文，第 1 步起只喂上一步刚吐出的 `idx_next`（先查 `past_kvs[0][0].size(2) >= max_seq_len` 防 RoPE 越界）；出口只对最后一个位置转 `.float()`，几乎零显存开销却让 `Top-p` 累加概率免受 BF16 舍入误差。
+   - **`repetition_penalty` 在最前**：放在 `temperature <= 0` 分支外面，确保连贪心解码也能抑制复读。
+   - **`temperature` → `top_k` → `top_p` → `softmax`**：`top_p` 依赖 `softmax` 概率累加，必须先除温度、再过 `top_k` 把尾巴置 `-inf`、再由 `top_p` 动态收口（记得 `remove_mask` 右移 1 格 + 首位置 `False`，永远保底留住第 1 名）。
+   - **`max_think_tokens` 硬刹车夹在“采样之后、`cat` 之前”**：到预算最后一步仍未闭合时，把 `idx_next` 强行替换成 `think_end_id`，这样历史序列 `idx` 与下一拍 Decode 喂入的 `inp = idx_next` 同时收到 `</think>`，模型下一拍立刻转入正文作答。
+   - **`eos_token_id` 放在 `cat` 之后**：保留完整结束符后立刻 `break` 提前收工。
+2. **单测偶遇的绝妙物理现象（`[39, 39, 39, 500, 500, 500, 500, 500]`）**：
+   - 未训练的新模型因为开了**残差缩放**，出口向量很接近输入词向量 $E[t]$；又因为**权重共享**，`lm_head` 乘 $E^\top$ 时自身点积 $E[t]\cdot E[t]$ 天然最大，所以没训过的模型会复读当前 token！
+   - 当思考刹车在第 4 步强行塞进 `500` 后，第 5 步立刻从复读 `39` 切成了复读 `500`——一次单测顺带肉眼证实了**残差缩放、权重共享、思考刹车与 KV Cache 透传**四项机制全部真实生效！
+
+---
+
+#### 8.5 里程碑存档（2026/12/20）
+- **`Thymi-2` 模型本体（[`model/thymi.py`](file:///c:/Users/DELL/Desktop/LLM/Thymi-2/model/thymi.py)）正式竣工**：精确参数量 **`120,937,984`（120.94M）**，与 [`config/thymi_config.py`](file:///c:/Users/DELL/Desktop/LLM/Thymi-2/config/thymi_config.py) 理论核算**一字不差**；`RMSNorm` / `RoPE` / `Attention` / `MLP+DecoderLayer` / `ThymiModel+generate` 全部完成模块化构建。
+- **下一大关预告**：分词器升级（`32,000` 词表 + `<think>`/`</think>` Special Token）& `uint16 memmap` + Sample Packing（`pad = 0%`）高速粮草管线。
