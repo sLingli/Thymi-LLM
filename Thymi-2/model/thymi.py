@@ -115,3 +115,17 @@ class Attention(nn.Module):
         attn_output = attn_output * torch.sigmoid(gate) 
         attn_output = self.o_proj(attn_output)
         return attn_output, new_kv
+
+#FFN
+
+class Thymi_MLP(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.gate_up_proj = nn.Linear(config.dim, config.hidden_dim * 2, bias=False)
+        self.down_proj = nn.Linear(config.dim, bias=False)
+
+    def forward(self, x):
+        gate, up = self.gate_up_proj(x).chunk(2, dim=-1)
+        return self.down_proj(F.silu(gate) * up)
+
+
