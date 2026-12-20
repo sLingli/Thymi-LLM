@@ -94,7 +94,7 @@ if __name__ == "__main__":
         emb = emb * 2
 
     kv_dim = cfg.n_kv_heads * cfg.head_dim
-    attn_per_layer = 2 * cfg.dim * cfg.dim + 2 * cfg.dim * kv_dim
+    attn_per_layer = 3 * cfg.dim * cfg.dim + 2 * cfg.dim * kv_dim
 
     if cfg.use_qk_norm:
         qk_norm_per_layer = 2 * cfg.head_dim
