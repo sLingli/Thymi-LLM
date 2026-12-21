@@ -269,3 +269,44 @@ $$\text{每步有效 Tokens} = \text{batch\_size} \times \text{accumulation\_ste
 #### 8.5 里程碑存档（2026/12/20）
 - **`Thymi-2` 模型本体（[`model/thymi.py`](file:///c:/Users/DELL/Desktop/LLM/Thymi-2/model/thymi.py)）正式竣工**：精确参数量 **`120,937,984`（120.94M）**，与 [`config/thymi_config.py`](file:///c:/Users/DELL/Desktop/LLM/Thymi-2/config/thymi_config.py) 理论核算**一字不差**；`RMSNorm` / `RoPE` / `Attention` / `MLP+DecoderLayer` / `ThymiModel+generate` 全部完成模块化构建。
 - **下一大关预告**：分词器升级（`32,000` 词表 + `<think>`/`</think>` Special Token）& `uint16 memmap` + Sample Packing（`pad = 0%`）高速粮草管线。
+
+
+---
+
+2026/12/21
+### 9. 二代现代 BPE 分词器 vs 一代分词器：六大升级与 Special Tokens 命名玄机
+
+对比代码：
+- **一代**（[`FirstLLM_100M_Colab/data/train_tokenizer.py`](file:///c:/Users/DELL/Desktop/LLM/FirstLLM_100M_Colab/data/train_tokenizer.py)）：16k 词表 + 5 个特殊符 + `NFKC()` 强归一化 + 老 GPT-2 默认 `ByteLevel` 正则 + 字节数误传进度条。
+- **二代**（[`Thymi-2/tokenizer/train_tokenizer.py`](file:///c:/Users/DELL/Desktop/LLM/Thymi-2/tokenizer/train_tokenizer.py)）：32k 词表 + 8 个规范特殊符（含 `<think>`/`</think>`）+ 零归一化无损往返 + Qwen / LLaMA-3 风格单数字拆分正则 + `max_samples` 抽样与 `argparse` 命令行化。
+
+#### 9.1 六处改动分别好在哪里、有什么用？
+
+| 对比维度 | 一代分词器 | 二代分词器（`Thymi-2`） | 核心收益与用处 |
+|---|---|---|---|
+| **① 词表大小** | `16,000` | **`32,000`** | 中文常用词与英文词根翻倍，**压缩率提升 ~15%~25%**（同样 2048 窗口装更多内容、生成吐字更快）；`% 64 == 0` 吃满 Tensor Core，且 `<= 65535` 完美装进 **`uint16`**（1 token 仅 2 字节）。代价是嵌入层多 `12.3M` 参数（因权重共享，`lm_head` 零额外参数，性价比极高） |
+| **② Special Tokens** | 仅 5 个（无独立 `<pad>`，拿 `<unk>` ID `0` 混充；用 `<s>`/`</s>`） | 规范 **8 个（ID `0~7` 锁死）**：`<pad>`, `<unk>`, `<\|bos\|>`, `<\|eos\|>`, `<\|im_start\|>`, `<\|im_end\|>`, `<think>`, `</think>` | `<pad>` 与 `<unk>` 彻底分家；`<\|eos\|>` 给下一步 **Sample Packing** 当文章分隔墙防串戏；`<think>`/`</think>` 锁死为**不可拆分的单 Token**，支撑思考模式与 `generate()` 硬刹车 |
+| **③ 文本归一化** | 开了 **`NFKC()`** | **彻底删除 `NFKC()`**（零归一化） | `NFKC` 会静默篡改原文（把数学上标 `x²` 暴力改成 `x2`、把 `½` 改成 `1/2`、改变特殊符号）；删掉后与 GPT-4 / LLaMA-3 / DeepSeek 一致，实现中文/代码缩进/数学公式/Emoji **100% 字节无损往返** |
+| **④ 预切分正则** | 默认 `ByteLevel()`（内置老 GPT-2 正则，`\p{N}+` 绑整串数字） | **`Split(Regex(PAT))` + `ByteLevel(use_regex=False)`**（核心 **`\p{N}` 单数字拆分**） | 老正则会把 `2026`、`1234` 粘成单 token，小模型看不见个十百千位导致算术极差；强制把每个数字单独拆开（`['2','0','2','6']`）大幅提升数学和计数推理，同时保护代码缩进与中英文/标点边界不乱粘 |
+| **⑤ 进度条与抽样** | `length=os.path.getsize()`（把字节数当条数传，进度条不准；必须扫完整个几十 GB 文件） | **`read_texts(..., max_samples=...)`** + `length=max_samples` | 训 32k 词表抽 `50万~100万` 条高多样性语料即可几分钟出炉，不用苦等全量扫描，进度条也 100% 精准 |
+| **⑥ 工程化与自检** | 写死路径，只测一句短中文，默认 `skip_special_tokens=True` | **`argparse` 命令行参数** + 综合无损自检（`skip_special_tokens=False` 严格 `==` 断言） | 本地秒测 / Colab 实训无缝切换；存盘瞬间自动核对 8 个 ID、单数字切分与 `<think>` 原样还原 |
+
+---
+
+#### 9.2 为什么 `<|bos|>`、`<|eos|>`、`<|im_start|>` 带竖线 `||`，而 `<pad>`、`<unk>`、`<think>` 没有？
+
+**先说结论：这不是 PyTorch 或 `tokenizers` 库的硬性语法规定！**
+在模型眼里，任何 Special Token 最终都只是一个整数 ID（`0 ~ 7`），哪怕叫 `<AAA>` 也能正常跑。之所以主流大模型圈形成了这种“有的带 `||`、有的不带”的分层写法，背后有 **2 个非常实在的工程与生态原因**：
+
+1. **核心原因：`<|...|>` 是“防撞车盔甲”，专门隔离系统级控制指令与真实网页/HTML 文本！**
+   - 互联网预训练语料里充满了 HTML / XML / Markdown 代码。例如一代用的 `<s>` / `</s>` 在 HTML 里就是真实存在的**删除线标签**（`<s>原价99</s>`）！
+   - 如果文章里真的出现了 `</s>`，分词器会直接把它当成**文章结束控制符**，导致模型莫名其妙截断或错乱，也容易遭受 Prompt 注入。
+   - OpenAI 从 GPT-2 开始引入 **`<|...|>` 竖线双层括号**（如 `<|endoftext|>`、`<|im_start|>`、`<|im_end|>`，随后被 Qwen / LLaMA-3 / DeepSeek 广泛沿用）：正常人类文章和代码里几乎绝不会自然写出 `<|eos|>` 或 `<|im_start|>`，从而把**底层系统控制信号**和**普通正文**彻底隔离开。
+2. **为什么另外两类不加 `||`？（历史约定 + 生态兼容）**
+   - **`<pad>` / `<unk>`（传统内部占位符）**：从早期 NLP（Transformer 2017 / SentencePiece）沿袭下来的通用短写法；它们只由代码内部按 ID 填充或兜底，几乎永远不会由用户输入或由模型主动生成，不存在撞 HTML 风险。
+   - **`<think>` / `</think>`（内容结构标签）**：由 **DeepSeek-R1 / Qwen3** 确立的新一代行业事实标准。它故意采用成对标签风格（不加 `|`），既方便人类和前端直接阅读、用正则 `<think>(.*?)</think>` 拆分思考区与正文，也能让 `Thymi-2` 无缝兼容开源思考数据集和评测脚本。
+
+> **一句话记忆法**：
+> - **`<|...|>`（带竖线）** = 底层系统控制信号（防跟网页 HTML 撞车）；
+> - **`<pad>` / `<unk>`** = 传统内部占位符（历史沿用）；
+> - **`<think>` / `</think>`** = 推理结构标签（对齐 DeepSeek / Qwen 生态标准）。
