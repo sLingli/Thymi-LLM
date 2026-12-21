@@ -310,3 +310,36 @@ $$\text{每步有效 Tokens} = \text{batch\_size} \times \text{accumulation\_ste
 > - **`<|...|>`（带竖线）** = 底层系统控制信号（防跟网页 HTML 撞车）；
 > - **`<pad>` / `<unk>`** = 传统内部占位符（历史沿用）；
 > - **`<think>` / `</think>`** = 推理结构标签（对齐 DeepSeek / Qwen 生态标准）。
+
+
+---
+
+### 10. 为什么二代新增了 `data/prepare_bin.py`？（一代为什么没有？）
+
+**一句话定位**：[`Thymi-2/data/prepare_bin.py`](file:///c:/Users/DELL/Desktop/LLM/Thymi-2/data/prepare_bin.py) 是二代在“原始文本语料”和“正式训练”之间新增的一道**离线预处理工序**——开训前一次性把多 GB 文本 `.jsonl` 批量编码、用 `<|eos|>` 首尾拼成一条紧凑的 **`uint16` 纯数字二进制长河（`.bin`）**，顺带生成一份极小的 `.meta.json` 统计旁文件。
+
+#### 一代为什么没有它？付出过什么实测代价？
+一代省掉了这道工序，直接把 `7.7 GB` 纯文本 `pretrain.jsonl` 扔进 [`FirstLLM_100M_Colab/data/dataset.py`](file:///c:/Users/DELL/Desktop/LLM/FirstLLM_100M_Colab/data/dataset.py#L65-L91)，让 CPU **一边训练、一边现干 4 件苦活**：
+1. 每读 1 条就 `open() / seek() / readline() / close()` 开关一次磁盘文件（509 万次）；
+2. 现场 `json.loads()` 解析文本；
+3. 现场 `tokenizer.encode()` 实时切词；
+4. `collate_fn` 按批内最长补 `0` Padding。
+
+**一代 Colab L4 / A100 实测暴露了三大硬伤**：
+- **白烧 1/4 算力（`pad = 23.2%`）**：即便开了动态 Padding，仍有近四分之一显存和算力花在无意义的填充 `0` 上；
+- **木桶换短板预警**：一代因为手写 Eager Attention 太慢（L4 `11.9k tok/s`），CPU 现分词勉强藏住了；一旦二代靠 **FlashAttention + `torch.compile`** 把 GPU 拉快 3~4 倍，边训边拆 JSON 现分词立刻就会卡死 CPU、让显卡干等；
+- **反复做无用功**：换学习率/优化器重训几轮，同一份 7.7 GB 文本就要被重复解析和分词好几遍。
+
+#### `prepare_bin.py` 的 5 大核心作用（一石五鸟）
+
+| 序号 | 核心作用 | 具体收益 |
+|---|---|---|
+| **①** | **为 Sample Packing 铺路，Padding 归零** | 每篇文章末尾插 `<\|eos\|>` 首尾相连成数字长河；下一步 `Dataset` 等长切满 2048 块，**`pad` 从 `23.2%` 直降到 `0.0%`**，白捡 **+30% 有效吞吐** |
+| **②** | **消灭训练期 CPU/IO 瓶颈** | 训练时零 JSON 解析、零实时分词、零百万次开关文件，直接用 `np.memmap` 按字节偏移秒切现成整数，喂饱高速 GPU |
+| **③** | **磁盘体积腰斩 + 恒定低内存流式写盘** | 词表 `32,000 <= 65,535`，用 **`np.uint16`** 存 1 token 仅占 **2 字节**（20 亿 tokens = **4.0 GB**，比一代 7.7 GB JSONL 小一半）；`encode_batch` 开满 Rust 多核并发，`arr.tofile()` 逐批刷盘，处理几十 GB 语料内存只占几十 MB |
+| **④** | **一次打包、全系列终身复用** | 同一份 `.bin` 可反复喂给 AdamW vs Muon 消融、不同超参实验，乃至未来的 **`Thymi-v3` Loop Transformer**，严保严格同数据对比且不再重复花时间分词 |
+| **⑤** | **输出 `.meta.json` 解锁跨词表 `BPB` 打分** | 边打包边记下总 UTF-8 字节数与总 Token 数，算出 `bytes_per_token`，验证时即可计算公平的 **BPB（每字节比特数）** $\text{BPB} = \frac{\text{val\_loss}}{\ln(2) \times \text{bytes\_per\_token}}$，让 **32k 词表的 `Thymi-2`** 与 **16k 词表的 `Thymi-100M-v1`** 真正同台比高下 |
+
+#### 两个实战防坑备忘
+1. **写盘前必须断言 `vocab_size <= 65535`**：超过 65,535 强转 `uint16` 会静默整数回绕，整份数据瞬间报废；
+2. **Windows `np.memmap` 句柄锁**：在单测里用 `TemporaryDirectory()` 时，退出目录前需先 `del mm` 释放文件映射句柄，否则 Windows 会报 `WinError 32`。
