@@ -343,3 +343,52 @@ $$\text{每步有效 Tokens} = \text{batch\_size} \times \text{accumulation\_ste
 #### 两个实战防坑备忘
 1. **写盘前必须断言 `vocab_size <= 65535`**：超过 65,535 强转 `uint16` 会静默整数回绕，整份数据瞬间报废；
 2. **Windows `np.memmap` 句柄锁**：在单测里用 `TemporaryDirectory()` 时，退出目录前需先 `del mm` 释放文件映射句柄，否则 Windows 会报 `WinError 32`。
+
+
+---
+
+2026/12/22
+### 11. `Dataset` 到底叫什么？以及两版 `data/dataset.py` 全面对比
+
+#### 11.1 先正名：`dataset.py` 叫什么？它是“数据处理”吗？
+
+**`Dataset` 中文叫“数据集类”（更形象地说是训练期的“数据读取器 / 取餐窗口”），它不是离线数据清洗本身！**
+
+用一条**餐厅流水线**分清数据链路里 4 个角色的分工：
+1. **`download_corpus.py`（采购员）**：从网上把原始文本食材拉回本地；
+2. **`prepare_bin.py`（离线数据预处理 / 中央厨房）**：开火前一次性洗菜切菜，把文本压成紧凑的 `uint16 .bin` 标准半成品；
+3. **`dataset.py` 里的 `Dataset`（取餐窗口 / PyTorch 标准接口）**：专门对接 PyTorch 训练框架，只需回答两个问题：
+   - `__len__()`：“我这一共有多少道题？”
+   - `__getitem__(i)`：“给你题号 `i`，立马把第 `i` 道题的 `(X, Y)` 递出来！”
+4. **`DataLoader` + `collate_fn`（服务员 + 端盘拼菜）**：负责多线程把单道题装成一盘一盘的 `Batch`（比如一次端 8 道题喂给 GPU）；遇到长短不一的样本（如 SFT 对话）时，`collate_fn` 负责对齐补齐装盘。
+
+---
+
+#### 11.2 两版 `data/dataset.py` 核心对比
+
+对比代码：
+- **一代**（[`FirstLLM_100M_Colab/data/dataset.py`](file:///c:/Users/DELL/Desktop/LLM/FirstLLM_100M_Colab/data/dataset.py)）：实时读 JSONL + 现分词 + 动态 Padding 预训练 + 单轮滑窗 `loss_mask` SFT。
+- **二代**（[`Thymi-2/data/dataset.py`](file:///c:/Users/DELL/Desktop/LLM/Thymi-2/data/dataset.py)）：`PretrainBinDataset`（延迟 `memmap` + `pad=0%` 满载无缝切块）+ 多轮双模思考 `SFTDataset` + 64 倍数对齐 `sft_collate_fn`。
+
+##### A. 预训练数据集对比（`PretrainDataset` vs `PretrainBinDataset`）
+
+| 对比维度 | 一代 `PretrainDataset` | 二代 `PretrainBinDataset` | 核心提升 |
+|---|---|---|---|
+| **① 数据源格式** | 纯文本 `pretrain.jsonl`（7.7 GB） | 离线压好的 `uint16` `pretrain.bin`（约 4.0 GB） | 体积腰斩，训练期彻底免去 JSON 解析与实时分词 |
+| **② 单条读取方式** | `__getitem__` 每次 `open/seek/readline/close` + `json.loads` + `tokenizer.encode` | 延迟打开 **`np.memmap(..., dtype=uint16, mode="r")`**，按 `start = idx * seq_len` 零拷贝切 `seq_len + 1` 个整数 | 零百万次开关文件、零实时分词、内存占用极低，多进程 DataLoader & Windows 均安全（附 `close()` 释放句柄） |
+| **③ Padding 浪费** | 需要 `collate_fn` 按批内最长补 `0`，实测 **`pad = 23.2%`** | 每条严格满载 `seq_len`（2048），**`pad = 0.0%`**，直接删除预训练 `collate_fn` 和 `loss_mask` | 白捡 **+30% 有效 Token 吞吐**，相邻样本 `y0[-1] == x1[0]` 无缝衔接，1 个 token 不浪费也不重复 |
+| **④ 样本数计算** | 预扫描全文件记录 509 万行字节偏移（启动慢、占内存） | 一行公式 **`(os.path.getsize(bin_path) // 2 - 1) // seq_len`** | 毫秒级瞬间启动，绝不越界 |
+
+##### B. 指令微调数据集对比（`SFTDataset` + `collate_fn`）
+
+| 对比维度 | 一代 `SFTDataset` | 二代 `SFTDataset` + `sft_collate_fn` | 核心提升 |
+|---|---|---|---|
+| **① 多轮 `loss_mask` 机制** | 先拼整段字符串再滑窗搜 `<\|im_start\|>assistant\n`，匹配第 1 次就 **`break`** 并把后面全标 `1` | **逐轮直接编码并同步构造 `loss_mask`**（`system/user` 轮次标 `0`，每轮 `assistant` 前缀标 `0`、主体标 `1`、尾部换行标 `0`） | **彻底根治一代多轮 Bug**（第 2、3 轮用户提问绝不再被错标 `1`），且 100% 免疫用户提问里夹带 `<\|im_start\|>assistant` 的提示词注入 |
+| **② 思考模式支持** | 无思考概念，只有纯 `content` | 原生支持 **Hybrid Thinking 双模模板**：有 `"thinking"` 拼 `<think>\n...\n</think>\n`，无 `"thinking"` 按开关拼空 `<think>\n\n</think>\n`（已有 `<think>` 标签不重复套壳） | 同一模型同时学会慢思考与快答，`<think>...</think>` 与正文及 `<\|im_end\|>` 一并算 Loss，无缝对接 `generate()` 思考硬刹车 |
+| **③ 批对齐与编译友好** | `collate_fn` 硬编码补 `0` 到本批任意最大长度（如 317、319、321） | **`sft_collate_fn(..., pad_id=0, pad_to_multiple=64)`**，用 `torch.full` 按 `pad_id` 补齐并向上对齐 **64 的倍数** | 避免 SFT 开 `torch.compile` 时因为每批长度各异疯狂触发重编译，同时吃满 GPU Tensor Core |
+
+---
+
+#### 11.3 第二大关完工里程碑（2026/12/22）
+- 分词器（[`tokenizer/train_tokenizer.py`](file:///c:/Users/DELL/Desktop/LLM/Thymi-2/tokenizer/train_tokenizer.py)）、二进制打包（[`data/prepare_bin.py`](file:///c:/Users/DELL/Desktop/LLM/Thymi-2/data/prepare_bin.py)）、双数据集（[`data/dataset.py`](file:///c:/Users/DELL/Desktop/LLM/Thymi-2/data/dataset.py)）全部手敲成型并打通端到端测试（`Tokenizer → Dataset → ThymiModel`）。
+- **下一大关预告**：第三大关——现代训练引擎（`Fused AdamW` 1D/2D 分组 + `Muon` 可选切换 + `WSD` 调度 + `torch.compile` + 真断点续训 + `BPB` 全维度遥测）。
