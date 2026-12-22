@@ -392,3 +392,35 @@ $$\text{每步有效 Tokens} = \text{batch\_size} \times \text{accumulation\_ste
 #### 11.3 第二大关完工里程碑（2026/12/22）
 - 分词器（[`tokenizer/train_tokenizer.py`](file:///c:/Users/DELL/Desktop/LLM/Thymi-2/tokenizer/train_tokenizer.py)）、二进制打包（[`data/prepare_bin.py`](file:///c:/Users/DELL/Desktop/LLM/Thymi-2/data/prepare_bin.py)）、双数据集（[`data/dataset.py`](file:///c:/Users/DELL/Desktop/LLM/Thymi-2/data/dataset.py)）全部手敲成型并打通端到端测试（`Tokenizer → Dataset → ThymiModel`）。
 - **下一大关预告**：第三大关——现代训练引擎（`Fused AdamW` 1D/2D 分组 + `Muon` 可选切换 + `WSD` 调度 + `torch.compile` + 真断点续训 + `BPB` 全维度遥测）。
+
+
+---
+
+### 12. 二代优化器与学习率引擎 `optim.py` vs 一代全面对比（2026/12/22）
+
+对比代码：
+- **一代**（[`FirstLLM_100M_Colab/train_pretrain.py:84-93, 234-238`](file:///c:/Users/DELL/Desktop/LLM/FirstLLM_100M_Colab/train_pretrain.py#L234-L238)）：在训练脚本里裸调默认 `AdamW(model.parameters(), weight_decay=0.01)` + 写死总步数的 Cosine 退火。
+- **二代**（[`Thymi-2/optim.py`](file:///c:/Users/DELL/Desktop/LLM/Thymi-2/optim.py)）：独立抽离的现代优化引擎，内置 **`Fused AdamW` 精调三件套**、**Kimi Moonlight 同款混合 `Muon`**、**`MultiOptimizer` 统一遥控器** 与 **`WSD` / `Cosine` 双模调度器**，预训练与 SFT 无缝复用。
+
+#### 12.1 六大核心维度对比
+
+| 对比维度 | 一代（裸 `AdamW` + Cosine） | 二代（[`Thymi-2/optim.py`](file:///c:/Users/DELL/Desktop/LLM/Thymi-2/optim.py)） | 核心收益与原因 |
+|---|---|---|---|
+| **① 权重衰减分组** | 一刀切对所有参数施 `weight_decay=0.01`（连 1D `RMSNorm` 都被往 `0` 拽） | **1D / 2D 参数精准分组**：`p.ndim >= 2` 施 `weight_decay=0.1`；`p.ndim < 2`（所有 `Thymi_RMSNorm` / bias）强制 **`0.0`** | 不压坏归一化层缩放系数，同时允许 2D 权重用标准强正则 `0.1` 提升泛化 |
+| **② 二阶矩超参 `betas`** | PyTorch 默认 `(0.9, 0.999)`（二阶矩记忆半衰期长达 ~1000 步） | 主流 LLM 标配 **`(0.9, 0.95)`**（半衰期仅 ~20 步） | 遇到梯度尖刺时自适应分母响应与恢复速度快一个数量级，配合 `QK-Norm` 更稳 |
+| **③ CUDA 算子融合** | 默认 `fused=False`（逐张量发射上百个零碎小 Kernel） | GPU 自动开启 **`fused=(device == "cuda")`** | CUDA 单核融合更新全部权重，数学结果 0 差异、免费提速（CPU 单测自动回退 `False`） |
+| **④ 前沿换芯 `Muon`** | 无 | 新增 **Kimi Moonlight 同款混合 `Muon`**：隐藏层 2D 矩阵走 `Muon`（5 步 Newton-Schulz 正交化 + RMS 匹配），词表与 1D Norm 留给 `Fused AdamW` | 拉齐稀有学习方向、**隐藏层优化器显存直接砍半**（无需二阶矩 `v` 账本）；命令行一键 `--optimizer muon` 即可与 `adamw` 同台消融 |
+| **⑤ 学习率调度** | 只有 Cosine（总步数必须提前写死，中途加数据续训很难衔接） | 默认 **`WSD`（Warmup 3% → Stable 82% → Decay 15%）**，同时兼容 `cosine` | 只要还在高学习率平台期，随时续喂新语料无缝衔接；收尾最后 15% 快速退火着陆（还能顺手切入高浓度“退火小灶”语料） |
+| **⑥ 接口统一封装** | 无 | **`MultiOptimizer` 二合一遥控器** + `set_lr()` + `name.removeprefix("_orig_mod.")` | 训练循环里 `zero_grad / step / state_dict / load_state_dict` 与单优化器完全一致，且免疫 `torch.compile` 加前缀导致的分错篮子暗坑 |
+
+---
+
+#### 12.2 吃透 `Muon` 的 3 个关键直觉
+1. **为什么要做 5 步 Newton-Schulz 矩阵正交化？**
+   - 普通梯度矩阵往往在少数“热门方向”上奇异值极大、在很多“冷门但重要的特征方向”上奇异值极小；
+   - 5 次极轻量的 `bfloat16` 矩阵乘（`X = a*X + (b*A + c*A@A) @ X`）能瞬间把矩阵的所有奇异值拉齐到 `1.0` 附近，让冷门方向也能大步前进，同时省掉整份二阶矩 `v` 显存。
+2. **为什么更新步长要乘 `0.2 * sqrt(max(A, B))`？（Kimi Moonlight 核心发现）**
+   - AdamW 的更新步长均方根（RMS）天然约等于 `0.2`，而正交化矩阵的元素 RMS 只有 $\frac{1}{\sqrt{\max(A, B)}}$；
+   - 乘上 `0.2 * sqrt(max(A, B))` 后，**Muon 的实际步幅精准对齐 AdamW**，于是可以直接和 AdamW **共用 `lr = 3e-4` 和 `weight_decay = 0.1`**，彻底省去重新找学习率的炼丹成本！
+3. **为什么词表（`tok_embeddings` / `lm_head`）和 1D Norm 不能进 `Muon`？**
+   - 1D 向量不是矩阵，无法做 2D 正交化；而词表权重每步只有当前 batch 出现的极稀疏几行有梯度，强行整体正交化会破坏稀有词向量，因此业界铁律是 **隐藏层 2D 矩阵走 `Muon` + 词表与 1D Norm 留给 `AdamW`**。
