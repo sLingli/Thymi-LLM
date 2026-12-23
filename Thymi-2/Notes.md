@@ -424,3 +424,58 @@ $$\text{每步有效 Tokens} = \text{batch\_size} \times \text{accumulation\_ste
    - 乘上 `0.2 * sqrt(max(A, B))` 后，**Muon 的实际步幅精准对齐 AdamW**，于是可以直接和 AdamW **共用 `lr = 3e-4` 和 `weight_decay = 0.1`**，彻底省去重新找学习率的炼丹成本！
 3. **为什么词表（`tok_embeddings` / `lm_head`）和 1D Norm 不能进 `Muon`？**
    - 1D 向量不是矩阵，无法做 2D 正交化；而词表权重每步只有当前 batch 出现的极稀疏几行有梯度，强行整体正交化会破坏稀有词向量，因此业界铁律是 **隐藏层 2D 矩阵走 `Muon` + 词表与 1D Norm 留给 `AdamW`**。
+
+
+---
+
+2026/12/23
+### 13. 二代预训练引擎（`train_pretrain.py` + `tools/train_utils.py`）vs 一代对比 & `/boost` 深度审查踩坑全录
+
+对比代码：
+- **一代**（[`FirstLLM_100M_Colab/train_pretrain.py`](file:///c:/Users/DELL/Desktop/LLM/FirstLLM_100M_Colab/train_pretrain.py)，619 行）：裸 Eager 模式 + `eval_batches=32` 随 `batch_size` 变题 + 现读 JSONL/分词/Padding + 仅 Cosine/AdamW + 单文件大杂烩。
+- **二代**（[`Thymi-2/train_pretrain.py`](file:///c:/Users/DELL/Desktop/LLM/Thymi-2/train_pretrain.py) + [`Thymi-2/tools/train_utils.py`](file:///c:/Users/DELL/Desktop/LLM/Thymi-2/tools/train_utils.py)）：通用工具抽离复用 + `torch.compile` + TF32 + 零 Padding 直读 + 固定样本加权验证 & **`BPB`** 跨词表指标 + `AdamW / Muon` 与 `WSD / Cosine` 一键消融 + 可编程调用 `run_pretrain()`。
+
+#### 13.1 两版预训练引擎 7 大核心升级对照
+
+| 对比维度 | 一代 `train_pretrain.py`（619 行） | 二代 `train_pretrain.py` + `train_utils.py` | 核心收益 |
+|---|---|---|---|
+| **① 代码模块化** | `Tee` / `Sampler` / `atomic_save` / `get_lr` 全堆在 1 个脚本里 | 公共设施抽离至 [`tools/train_utils.py`](file:///c:/Users/DELL/Desktop/LLM/Thymi-2/tools/train_utils.py)，优化器/调度抽离至 [`optim.py`](file:///c:/Users/DELL/Desktop/LLM/Thymi-2/optim.py)，主引擎封装 `run_pretrain()` | 后续 `train_sft.py` 直接复用零重复，且可在本地 3 秒跑通端到端单元测试 |
+| **② 编译与硬件加速** | 裸跑 Eager，无 TF32 配置 | **`setup_cuda_perf()` 开 TF32 + `torch.compile(raw_model)`**（支持 `--no-compile` 消融）；Dynamo 实测 **`fullgraph=True` 0 次图打断**（含 `checkpoint_stride=0/1/2`） | 自动融合 `RMSNorm`、`SwiGLU` 等零碎算子，直击一代 MFU `5.9%~9.1%` 瓶颈 |
+| **③ 权重存盘洁净度** | 无 `compile` 问题 | 严格遵循 **`raw_model` → 建优化器 → 读断点 → 最后 `torch.compile`**，所有存盘一律走 **`unwrap_model(model).state_dict()`** | 彻底杜绝 `"_orig_mod."` 脏前缀，云端 compile 训出的权重可无缝搬回本地 CPU 聊天加载 |
+| **④ 数据流与 Padding** | 需加载 `tokenizer` + `PretrainDataset` + `collate_fn` + `loss_mask`，`pad = 23.2%` | 直连 `PretrainBinDataset` + `drop_last=True`，循环精简为 `for X, Y in pbar:`，**`pad = 0.0%`** | 彻底消灭实时分词与 1/4 无效填充浪费，消除 Epoch 末尾残批触发的多余重编译 |
+| **⑤ 验证集与跨词表公平性** | `eval_batches = 32` 随 `batch_size` 变题（换 A100 出现 `+0.08` 假台阶），只有 `val_loss` | **`Subset(..., eval_samples)` 锁死固定考卷 + 按真实 Token 加权平均** + 自动读 `.meta.json` 算 **`val_bpb`** | 换卡调 Batch 考卷 100% 不变；32k 二代可直接用 `BPB` 与 16k 一代科学比智商 |
+| **⑥ 优化器与调度** | 写死默认 `AdamW` + `Cosine` | CLI 一键切换 **`--optimizer adamw / muon`**、**`--scheduler wsd / cosine`**、**`--checkpoint-stride 0/1/2`** | 不改一行源码即可在 Colab 跑同数据同种子严格消融实验 |
+| **⑦ 断点续训与资源回收** | `sys.stdout = Tee(...)` 退出不还原，未关闭文件句柄 | `finally:` 统一释放 `memmap` 句柄、关闭日志文件并还原 `sys.stdout`；实测 `AdamW` & `Muon` 中断续训**逐比特完全一致（`max_diff = 0.00e+00`）** | 跨平台（Windows/Linux）单测连续跑多轮无 `WinError 32` 与输出串台 |
+
+---
+
+#### 13.2 `/boost` 深度代码审查揪出的 7 个高价值工程暗坑（必看复盘！）
+
+这次让深度审查流程对 `train_pretrain.py` 做了静态分析 + 真跑压测，揪出了 7 个极容易在云端长训时悄悄坑人的隐蔽问题（其中 6 项已当场修复并通过 `tests/test_pretrain.py` 实测验收）：
+
+1. **🔥 GPU 隐形同步瓶颈：`s_loss += loss.item()` 每小步卡顿 16 次（已修复）**
+   - **隐患**：在 `accum_steps = 16` 的 micro-batch 循环里直接调 `loss.item()`，每次都会强制 `cudaStreamSynchronize` 让 CPU 等 GPU 停下来交出标量，每优化 1 步白白打断流水线 16 次！
+   - **修法**：用留在 GPU 上的 0 维张量累加 `s_loss = s_loss + loss.detach()`，仅在攒满 `micro_count == accum` 时取 1 次 `s_loss.item()` 后 `s_loss.zero_()`，同步开销直降 16×。
+2. **🔥 空验证集假 `best.pth` + 末尾残批权重放大（已修复）**
+   - **隐患 A**：若 `val.bin` 长度不足 `seq_len + 1`（`n_val == 0`），`evaluate()` 返回 `0.0 / max(1, 0) = 0.0`，瞬间打败 `inf` 误存一份未训练的假 `pretrain_best.pth`！
+   - **隐患 B**：不加 `drop_last=True` 且用 `math.ceil` 时，Epoch 末尾只有 1 条样本的残批会被赋予和满批一样的 `1 / accum` 梯度权重（把残批样本放大 `batch_size` 倍），还会触发 `torch.compile` 为新形状重编译。
+   - **修法**：`n_val > 0` 才建 `val_loader`、`evaluate()` 无样本时返回 `float("inf")`；训练 `DataLoader` 加 `drop_last=True` 并改用 `len(dataset) // cfg.batch_size`。
+3. **🔥 `did_pause` 计时漏扣导致 `tok/s` 假性崩盘（已修复）**
+   - **隐患**：旧逻辑仅在 `did_pause and global_step % log_interval == 0` 时重置 `t_window`；一旦 `eval_interval` 不能被 `log_interval` 整除，评估和写盘时间会全算进训练耗时，实测能把 `tok/s` 假性拉低 **4.5 倍**！
+   - **修法**：评估/存盘前记 `t_pause = time.perf_counter()`，结束后只要 `did_pause` 为真就精准平移 `t_window += time.perf_counter() - t_pause`。
+4. **🔥 第 1 步 `torch.compile` 编译耗时污染第 20 步吞吐 + 重复平均第 1 步（已修复）**
+   - **隐患**：`global_step == 1` 打完日志后没清空窗口，导致第 1 步长达 30~90 秒的首次 Triton 编译时间被算进第 `log_interval` 步，且第 1 步指标被统计了两次。
+   - **修法**：清空条件改为 `if global_step % cfg.log_interval == 0 or global_step == 1:`，第 2 步起立即进入纯净稳态测速。
+5. **🔥 跨设备续训时 `optimizer.load_state_dict` 悄悄覆盖 `fused` 标志（已修复）**
+   - **隐患**：PyTorch 的 `load_state_dict` 会把旧断点里存的 `group["fused"]` 原样覆写回来——若把 CPU 断点（`fused=False`）搬去 CUDA 续训，会悄无声息地关掉 Fused AdamW！
+   - **修法**：加载完断点后显式遍历 `optimizer.param_groups`，刷新 `g["fused"] = device.startswith("cuda")`。
+6. **🔥 间隔为 `0` 除零崩溃 + 看板缺少 `run_start / eval_final` + 已完工断点重复覆写（已修复）**
+   - 给 `eval_interval / save_interval` 补上 `> 0` 护栏防 `ZeroDivisionError`；补回 `run_start` 与 `eval_final` 对齐一代 `plot_metrics.py` 看板结构；用 `last_saved_step = global_step` 和 `last_eval_step` 避免重复验证和重跑已完工断点时白覆写文件。
+7. **⚠️ 留存的两条硬件/参数边界备忘（后续实训注意）**
+   - **BF16 优先，FP16 需配 `GradScaler`**：当前训练循环面向 L4 / A100 的 **`bfloat16`**（无需 `GradScaler`）；若未来切到老 T4 卡用 `float16`，必须补上 `torch.amp.GradScaler`（且兼容 `MultiOptimizer` 遍历子优化器）。
+   - **`--max-steps` 仅用于短时测速，别用来分段长训**：因为 `total_steps = min(total_steps, max_steps)` 会缩短学习率曲线总长度，正式长训应靠 `save_interval` + 断网续训跑完全程；另在 `seq_len=2048` 下注意力 FLOPs 约占 `6N` 的额外 36%，沿用 `6N` 公式算出的 `MFU%` 属于偏保守下界（便于直接对标一代）。
+
+---
+
+#### 13.3 第三大关（预训练全链路）完工里程碑（2026/12/23）
+- 预训练全链路（`Model` + `Tokenizer` + `prepare_bin` + `PretrainBinDataset` + `optim` + `train_utils` + `train_pretrain`）全部手敲完毕，并经 **`tests/test_pretrain.py`** 验证 `AdamW + WSD` / `Muon + Cosine` 双优化器断点续训、`BPB` 指标、干净权重重载及空验证集防呆全部绿灯通关！
