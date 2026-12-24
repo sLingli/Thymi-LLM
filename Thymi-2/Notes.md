@@ -479,3 +479,37 @@ $$\text{每步有效 Tokens} = \text{batch\_size} \times \text{accumulation\_ste
 
 #### 13.3 第三大关（预训练全链路）完工里程碑（2026/12/23）
 - 预训练全链路（`Model` + `Tokenizer` + `prepare_bin` + `PretrainBinDataset` + `optim` + `train_utils` + `train_pretrain`）全部手敲完毕，并经 **`tests/test_pretrain.py`** 验证 `AdamW + WSD` / `Muon + Cosine` 双优化器断点续训、`BPB` 指标、干净权重重载及空验证集防呆全部绿灯通关！
+
+
+---
+
+2026/12/24
+### 14. 二代双模思考 SFT 引擎 `train_sft.py` vs 一代对比 & 开源训练代码生态备忘
+
+对比代码：
+- **一代**（[`FirstLLM_100M_Colab/train_sft.py`](file:///c:/Users/DELL/Desktop/LLM/FirstLLM_100M_Colab/train_sft.py)）：无验证集盲训 + 假断点续训（不跳过已读样本）+ `strict=False` 松散加载 + 裸默认 `AdamW` + 单轮 `loss_mask`。
+- **二代**（[`Thymi-2/train_sft.py`](file:///c:/Users/DELL/Desktop/LLM/Thymi-2/train_sft.py)）：独立 SFT 验证集与 `sft_best.pth` + `ResumableRandomSampler` 真续训 + `strict=True` 严检 + 64 倍数对齐 + 双模思考模板 + `Fused AdamW` 1D/2D 分组 + `torch.compile` + `/boost` 全套工程护栏。
+
+#### 14.1 两版 SFT 引擎 7 大核心对比
+
+| 对比维度 | 一代 `train_sft.py` | 二代 `train_sft.py`（`Thymi-2`） | 核心收益 |
+|---|---|---|---|
+| **① 独立 SFT 验证集** | **无**（盲训 2 轮，完全不知道是否过拟合、哪一步最好） | 新增 `--val-data` + **`evaluate_sft()`**（按**有效助手回答 Token 数 `loss_mask.sum()`** 加权平均），刷出新低自动存 **`sft_best.pth`** | 精准抓到 SFT 最佳泛化点，防止过拟合把预训练底座背傻 |
+| **② 断点续训真实性** | **假续训**：断网后只恢复 `step`，仍从 `Epoch 1` 配 `shuffle=True` 重刷已学过的样本 | **真续训**：复用 `ResumableRandomSampler`，存 `epoch / step / samples_consumed / best_val_loss`，精准跳过已读样本 | 断网重连绝不重复背旧题导致局部过拟合 |
+| **③ 权重加载校验** | `load_state_dict(..., strict=False)` | **`strict=True`** 严格加载预训练底座（二代词表第 1 天即含 `<think>`/`</think>`，底座与 SFT 100% 同构） | 手滑传错配置或带 `_orig_mod.` 脏权重时当场报错拦住，绝不静默载入乱码 |
+| **④ 思考模式与多轮** | 仅单轮纯文本，多轮会误标第 2 轮用户输入为 `1` | 原生对接多轮同步 `loss_mask` + **`use_think_template=True`** 双模思考模板（慢思考 `<think>...</think>` + 快答 `<think>\n\n</think>`） | 同一模型同时学会深度草稿推理与快速直答，多轮对话无污染 |
+| **⑤ 编译与批对齐** | 裸 Eager，每批长度随机（如 317、319、321） | 接入 `torch.compile` + TF32，并配 **`sft_collate_fn(..., pad_to_multiple=64)`** | 长度归并到 64 倍数大幅减少重编译次数，兼顾 Tensor Core 效率与 SFT 速度 |
+| **⑥ 优化器与 GPU 同步** | 裸调默认 `AdamW(weight_decay=0.1)`，每小步调 `loss.item()` 卡同步 | 复用 `build_optimizer`（1D 零衰减 + 2D `0.1` + `betas=(0.9, 0.95)` + `fused=True`）；`s_loss` 放 GPU 累加、满步取 1 次 `.item()` | 保护 1D Norm 与预训练表征，消除梯度累积期无谓同步停顿 |
+| **⑦ 工程护栏与可测性** | 无 `Ctrl+C` 急救、退出不还原 `stdout`、无法本地自动单测 | 抽成 `run_sft()` + `drop_last=True` + `did_pause` 扣时 + 跨设备恢复 `fused` + `Ctrl+C` 急救 + `finally:` 清理，配 **`tests/test_sft.py`** 3 秒全链路验真 | 代码健壮、可维护，单测直接验证底座加载、续训与权重重载 |
+
+---
+
+#### 14.2 顺记：为什么大厂只放模型结构、真正的“开源训练源码”去哪看？
+
+1. **为什么 Qwen3.8 / DeepSeek-V4.1 / Kimi-K3 / GLM-5.3 只有 `modeling_*.py`？**
+   - 大厂开源以 **Open-Weights（开源权重）** 为主：`modeling_*.py` 是推理加载权重的刚需，而内部万卡训练框架（Megatron-LM 3D 并行、私有数据清洗管线、RL 集群调度）既属商业机密，又 90% 都在处理分布式通信，并不适合单卡学习。
+2. **单卡/小集群最值得参考的 4 类顶级开源训练源码标杆**：
+   - **预训练极限提速派**：Keller Jordan **`modded-nanogpt`** & Karpathy **`nanochat / llm.c`**（咱们 `Thymi-2` 的 `uint16 .bin + memmap`、`Muon`、`torch.compile` + 零同步 `s_loss`、`WSD` 正出自这条脉络）；
+   - **真·全链路开源大模型**：AllenAI **`OLMo-2`** & HuggingFace **`SmolLM / nanotron`**（从数据配方、分词器到预训练/SFT/DPO/RLVR 全开源）；
+   - **现代 SFT / 偏好对齐派**：PyTorch 官方 **`torchtune`**、HuggingFace **`TRL`**、**`LLaMA-Factory`**（逐轮 `loss_mask`、长度分桶、`SimPO / DPO` 核心参考）；
+   - **推理强化学习（GRPO / RLVR）派**：HuggingFace **`open-r1`** & 字节 **`verl`**（后续手写 ~50 行极简 `GRPO` 打磨 `<think>` 推理的直接蓝本）。
