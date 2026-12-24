@@ -1,0 +1,367 @@
+import argparse
+from dataclasses import asdict
+from datetime import datetime
+from functools import partial
+import gc
+import json
+import math
+import os
+import sys
+import time
+
+import torch
+from torch.utils.data import DataLoader
+from tokenizers import Tokenizer
+from tqdm import tqdm
+
+from config.thymi_config import ModelConfig, TrainConfig
+from data.dataset import SFTDataset, sft_collate_fn
+from model.thymi import ThymiModel
+from optim import build_optimizer, get_lr, set_lr
+from tools.train_utils import (
+    ResumableRandomSampler,
+    Tee,
+    atomic_save,
+    fmt_duration,
+    setup_cuda_perf,
+    unwrap_model,
+)
+
+
+@torch.no_grad()
+def evaluate_sft(model, val_loader, device: str, amp_dtype, use_amp: bool) -> tuple[float, float]:
+    """按有效助手回答 Token 数加权评估 SFT 验证集（绝不被 padding 或用户输入稀释）"""
+    t0 = time.perf_counter()
+    model.eval()
+    total_loss = 0.0
+    total_ans_tokens = 0.0
+    for X, Y, loss_mask in val_loader:
+        ans_toks = float(loss_mask.sum().item())
+        if ans_toks <= 0:
+            continue
+        X = X.to(device, non_blocking=True)
+        Y = Y.to(device, non_blocking=True)
+        loss_mask = loss_mask.to(device, non_blocking=True)
+        with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=use_amp):
+            _, loss, _ = model(X, targets=Y, loss_mask=loss_mask)
+        total_loss += loss.item() * ans_toks
+        total_ans_tokens += ans_toks
+    model.train()
+    avg_loss = (total_loss / total_ans_tokens) if total_ans_tokens > 0 else float("inf")
+    return avg_loss, time.perf_counter() - t0
+
+
+def parse_args():
+    mcfg = ModelConfig()
+    parser = argparse.ArgumentParser(description="Thymi-2 双模思考多轮 SFT 微调引擎")
+    parser.add_argument("--ckpt", type=str, required=True, help="预训练底座纯权重路径（如 ckpt/pretrain_best.pth）")
+    parser.add_argument("--data", type=str, default="data/processed/sft.jsonl")
+    parser.add_argument("--val-data", type=str, default="data/processed/sft_val.jsonl")
+    parser.add_argument("--tokenizer", type=str, default="tokenizer/tokenizer.json")
+    parser.add_argument("--out-dir", type=str, default="ckpt")
+    parser.add_argument("--log-dir", type=str, default="logs")
+    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--accum-steps", type=int, default=8, help="等效 batch = 8×8 = 64")
+    parser.add_argument("--seq-len", type=int, default=mcfg.max_seq_len)
+    parser.add_argument("--lr", type=float, default=2e-5, help="SFT 小步微调，防遗忘底座能力")
+    parser.add_argument("--epochs", type=int, default=2)
+    parser.add_argument("--checkpoint-stride", type=int, default=mcfg.checkpoint_stride)
+    parser.add_argument("--num-workers", type=int, default=2)
+    parser.add_argument("--log-interval", type=int, default=20)
+    parser.add_argument("--eval-interval", type=int, default=200)
+    parser.add_argument("--save-interval", type=int, default=200)
+    parser.add_argument("--no-think-template", action="store_true", help="关闭快答空 <think> 模板")
+    parser.add_argument("--no-compile", action="store_true")
+    parser.add_argument("--max-steps", type=int, default=0)
+    parser.add_argument("--no-resume", action="store_true")
+    parser.add_argument("--no-save", action="store_true")
+    return parser.parse_args()
+
+def run_sft(
+    model_cfg: ModelConfig,
+    cfg: TrainConfig,
+    ckpt_path: str,
+    tokenizer_path: str = "tokenizer/tokenizer.json",
+    log_dir: str = "logs",
+    use_think_template: bool = True,
+    max_steps: int = 0,
+    no_save: bool = False,
+) -> dict:
+    setup_cuda_perf()
+    torch.manual_seed(cfg.seed)
+
+    device = cfg.device if torch.cuda.is_available() else "cpu"
+    use_amp = device.startswith("cuda") and (cfg.dtype == "bfloat16")
+    amp_dtype = torch.bfloat16
+
+    os.makedirs(log_dir, exist_ok=True)
+    log_mode = "a" if cfg.resume else "w"
+    orig_stdout = sys.stdout
+    _log_file = open(os.path.join(log_dir, "train_sft.log"), log_mode, encoding="utf-8", buffering=1)
+    _metrics_file = open(os.path.join(log_dir, "sft_metrics.jsonl"), log_mode, encoding="utf-8", buffering=1)
+    sys.stdout = Tee(orig_stdout, _log_file)
+
+    def log_metric(record: dict) -> None:
+        record["ts"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        _metrics_file.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    try:
+        # 1. 造原始模型 + Fused AdamW (1D/2D 分组)
+        raw_model = ThymiModel(model_cfg).to(device)
+        optimizer = build_optimizer(raw_model, cfg, device=device)
+
+        # 2. 加载分词器 + 多轮双模思考数据集
+        tokenizer = Tokenizer.from_file(tokenizer_path)
+        pad_id = tokenizer.token_to_id("<pad>")
+        pad_id = 0 if pad_id is None else pad_id
+        collate = partial(sft_collate_fn, pad_id=pad_id, pad_to_multiple=64)
+
+        dataset = SFTDataset(cfg.data_path, tokenizer, max_length=cfg.max_seq_len, use_think_template=use_think_template)
+        assert len(dataset) > 0, "SFT 训练集为空！"
+        val_loader = None
+        if cfg.val_path and os.path.exists(cfg.val_path):
+            val_ds = SFTDataset(cfg.val_path, tokenizer, max_length=cfg.max_seq_len, use_think_template=use_think_template)
+            if len(val_ds) > 0:
+                val_loader = DataLoader(
+                    val_ds, batch_size=cfg.batch_size, shuffle=False,
+                    num_workers=min(2, cfg.num_workers) if device.startswith("cuda") else 0,
+                    pin_memory=device.startswith("cuda"), collate_fn=collate,
+                )
+
+        # 3. 算总步数
+        micro_per_epoch = len(dataset) // cfg.batch_size
+        steps_per_epoch = max(1, micro_per_epoch // cfg.accumulation_steps)
+        total_steps = steps_per_epoch * cfg.epochs
+        if max_steps > 0:
+            total_steps = min(total_steps, max_steps)
+
+        # 4. 加载权重（优先 SFT 真断点 > 预训练底座，严格校验 key）
+        last_ckpt_path = os.path.join(cfg.out_dir, "sft_last.pt")
+        best_ckpt_path = os.path.join(cfg.out_dir, "sft_best.pth")
+        final_ckpt_path = os.path.join(cfg.out_dir, "sft_final.pth")
+
+        start_epoch, global_step, start_sample_idx = 1, 0, 0
+        best_val_loss, prior_elapsed_s = float("inf"), 0.0
+
+        if cfg.resume and os.path.exists(last_ckpt_path):
+            print(f"  [SFT 续训] 加载真断点：{last_ckpt_path}")
+            ckpt = torch.load(last_ckpt_path, map_location="cpu")
+            raw_model.load_state_dict(ckpt["model"], strict=True)
+            optimizer.load_state_dict(ckpt["optimizer"])
+            for g in optimizer.param_groups:
+                if "fused" in g:
+                    g["fused"] = device.startswith("cuda")
+            start_epoch = int(ckpt.get("epoch", 1))
+            global_step = int(ckpt.get("step", 0))
+            start_sample_idx = int(ckpt.get("samples_consumed", 0))
+            best_val_loss = float(ckpt.get("best_val_loss", float("inf")))
+            prior_elapsed_s = float(ckpt.get("elapsed_seconds", 0.0))
+            del ckpt
+        else:
+            print(f"  [SFT 开局] 加载预训练底座：{ckpt_path}")
+            ckpt = torch.load(ckpt_path, map_location="cpu")
+            state = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+            raw_model.load_state_dict(state, strict=True)
+            del ckpt
+        gc.collect()
+        if device.startswith("cuda"):
+            torch.cuda.empty_cache()
+
+        use_compile = cfg.use_compile and device.startswith("cuda")
+        model = torch.compile(raw_model) if use_compile else raw_model
+
+        print("=" * 72)
+        print(f"  Thymi-2 双模思考 SFT | device={device} | lr={cfg.learning_rate} | think_tpl={use_think_template}")
+        print(f"  样本={len(dataset):,} | 总步数={total_steps:,} | 续训步={global_step:,} | compile={use_compile}")
+        print("=" * 72)
+        log_metric({
+            "event": "sft_start", "params": raw_model.count_parameters(),
+            "samples": len(dataset), "total_steps": total_steps, "resume_step": global_step,
+            "lr": cfg.learning_rate, "use_think_template": use_think_template,
+        })
+
+        session_t0 = time.perf_counter()
+        last_saved_step = global_step
+        last_eval_step = -1
+
+        def total_elapsed_s() -> float:
+            return prior_elapsed_s + (time.perf_counter() - session_t0)
+
+        def save_sft_checkpoint(cur_epoch: int, cur_samples: int, tag: str = "定时"):
+            nonlocal last_saved_step
+            if no_save:
+                return
+            payload = {
+                "model": unwrap_model(model).state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "epoch": cur_epoch, "step": global_step,
+                "samples_consumed": cur_samples, "best_val_loss": best_val_loss,
+                "elapsed_seconds": total_elapsed_s(), "model_cfg": asdict(model_cfg),
+            }
+            atomic_save(payload, last_ckpt_path)
+            last_saved_step = global_step
+            print(f"  [{tag}断点已保存] step={global_step:,}, samples={cur_samples:,}", flush=True)
+
+        # 开局考一次 SFT 验证集（看微调前的起点）
+        if val_loader is not None and global_step == 0:
+            v_loss, v_s = evaluate_sft(model, val_loader, device, amp_dtype, use_amp)
+            print(f"  [SFT 开局验证] step 0  val_loss={v_loss:.4f}  val_ppl={math.exp(min(20.0, v_loss)):.2f}  ({v_s:.1f}s)", flush=True)
+            log_metric({"event": "sft_eval", "step": 0, "val_loss": round(v_loss, 5), "val_s": round(v_s, 2)})
+
+        model.train()
+        stop_early = False
+        cur_epoch = start_epoch
+        committed_samples = start_sample_idx
+
+        try:
+            for epoch in range(start_epoch, cfg.epochs + 1):
+                if global_step >= total_steps:
+                    break
+                cur_epoch = epoch
+                epoch_start_idx = start_sample_idx if epoch == start_epoch else 0
+                committed_samples = epoch_start_idx
+
+                sampler = ResumableRandomSampler(len(dataset), seed=cfg.seed + epoch, start_index=epoch_start_idx)
+                dataloader = DataLoader(
+                    dataset, batch_size=cfg.batch_size, sampler=sampler,
+                    num_workers=cfg.num_workers if device.startswith("cuda") else 0,
+                    pin_memory=device.startswith("cuda"), collate_fn=collate, drop_last=True,
+                )
+
+                pbar = tqdm(dataloader, desc=f"SFT Epoch {epoch}", file=sys.stderr)
+                optimizer.zero_grad(set_to_none=True)
+
+                w_steps, w_loss, w_gnorm, w_ans_toks = 0, 0.0, 0.0, 0
+                s_loss = torch.zeros((), device=device)
+                s_ans_toks, s_samples, micro_count = 0, 0, 0
+                t_window = time.perf_counter()
+
+                for X, Y, loss_mask in pbar:
+                    batch_n = X.size(0)
+                    ans_toks = int(loss_mask.sum().item())
+                    X = X.to(device, non_blocking=True)
+                    Y = Y.to(device, non_blocking=True)
+                    loss_mask = loss_mask.to(device, non_blocking=True)
+
+                    with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=use_amp):
+                        _, loss, _ = model(X, targets=Y, loss_mask=loss_mask)
+
+                    s_loss = s_loss + loss.detach()
+                    s_ans_toks += ans_toks
+                    s_samples += batch_n
+                    micro_count += 1
+                    (loss / cfg.accumulation_steps).backward()
+
+                    if micro_count == cfg.accumulation_steps:
+                        gnorm = float(torch.nn.utils.clip_grad_norm_(raw_model.parameters(), cfg.grad_clip))
+                        lr = get_lr(
+                            global_step, total_steps, cfg.learning_rate,
+                            cfg.warmup_ratio, cfg.decay_ratio, scheduler=cfg.scheduler,
+                        )
+                        set_lr(optimizer, lr)
+                        optimizer.step()
+                        optimizer.zero_grad(set_to_none=True)
+
+                        global_step += 1
+                        committed_samples += s_samples
+                        w_steps += 1
+                        w_loss += s_loss.item() / cfg.accumulation_steps
+                        w_gnorm += gnorm
+                        w_ans_toks += s_ans_toks
+                        s_loss.zero_()
+                        s_ans_toks, s_samples, micro_count = 0, 0, 0
+
+                        if (cfg.log_interval > 0 and global_step % cfg.log_interval == 0) or global_step == 1:
+                            dt = max(1e-4, time.perf_counter() - t_window)
+                            avg_loss = w_loss / max(1, w_steps)
+                            ppl = math.exp(min(20.0, avg_loss))
+                            ans_tps = w_ans_toks / dt
+                            print(
+                                f"step {global_step:>5}/{total_steps} | loss={avg_loss:.4f} ppl={ppl:>6.2f} | "
+                                f"lr={lr:.2e} gnorm={w_gnorm/w_steps:.2f} | ans_tok/s={ans_tps/1e3:.1f}k | {fmt_duration(total_elapsed_s())}",
+                                flush=True,
+                            )
+                            log_metric({
+                                "event": "sft", "epoch": epoch, "step": global_step,
+                                "loss": round(avg_loss, 5), "ppl": round(ppl, 2), "lr": lr,
+                                "grad_norm": round(w_gnorm / w_steps, 4),
+                                "ans_tok_per_s": round(ans_tps, 1), "elapsed_s": round(total_elapsed_s(), 1),
+                            })
+                            w_steps, w_loss, w_gnorm, w_ans_toks = 0, 0.0, 0.0, 0
+                            t_window = time.perf_counter()
+
+                        t_pause = time.perf_counter()
+                        did_pause = False
+                        if val_loader is not None and cfg.eval_interval > 0 and global_step % cfg.eval_interval == 0:
+                            v_loss, v_s = evaluate_sft(model, val_loader, device, amp_dtype, use_amp)
+                            improved = v_loss < best_val_loss
+                            print(f"  [SFT 验证] step {global_step:>5}  val_loss={v_loss:.4f}  val_ppl={math.exp(min(20.0, v_loss)):.2f}  ({v_s:.1f}s){' ★ 新低!' if improved else ''}", flush=True)
+                            log_metric({"event": "sft_eval", "step": global_step, "val_loss": round(v_loss, 5), "is_best": improved, "val_s": round(v_s, 2)})
+                            if improved:
+                                best_val_loss = v_loss
+                                if not no_save:
+                                    atomic_save(unwrap_model(model).state_dict(), best_ckpt_path)
+                            last_eval_step = global_step
+                            did_pause = True
+
+                        if cfg.save_interval > 0 and global_step % cfg.save_interval == 0:
+                            save_sft_checkpoint(epoch, committed_samples, tag="定时")
+                            did_pause = True
+
+                        if did_pause:
+                            t_window += time.perf_counter() - t_pause
+
+                        if max_steps > 0 and global_step >= max_steps:
+                            stop_early = True
+                            break
+
+                start_sample_idx = 0
+                if stop_early:
+                    break
+        except KeyboardInterrupt:
+            print("\n  [捕获 Ctrl+C] 正在紧急保存 SFT 断点...")
+            save_sft_checkpoint(cur_epoch, committed_samples, tag="紧急")
+            return {"step": global_step, "best_val_loss": best_val_loss, "final_val_loss": None}
+
+        final_val = None
+        if val_loader is not None and global_step != last_eval_step:
+            final_val, v_s = evaluate_sft(model, val_loader, device, amp_dtype, use_amp)
+            print(f"\n  [SFT 最终验证] step {global_step:,}  val_loss={final_val:.4f}  val_ppl={math.exp(min(20.0, final_val)):.2f}  ({v_s:.1f}s)")
+            log_metric({"event": "sft_eval_final", "step": global_step, "val_loss": round(final_val, 5), "val_s": round(v_s, 2)})
+            if final_val < best_val_loss:
+                best_val_loss = final_val
+                if not no_save:
+                    atomic_save(unwrap_model(model).state_dict(), best_ckpt_path)
+
+        if not no_save:
+            if global_step != last_saved_step:
+                save_sft_checkpoint(cur_epoch, committed_samples, tag="收尾")
+            atomic_save(unwrap_model(model).state_dict(), final_ckpt_path)
+
+        return {"step": global_step, "best_val_loss": best_val_loss, "final_val_loss": final_val}
+    finally:
+        sys.stdout = orig_stdout
+        _log_file.close()
+        _metrics_file.close()
+
+
+def main():
+    args = parse_args()
+    mcfg = ModelConfig(max_seq_len=args.seq_len, checkpoint_stride=args.checkpoint_stride)
+    cfg = TrainConfig(
+        data_path=args.data, val_path=args.val_data, out_dir=args.out_dir,
+        batch_size=args.batch_size, accumulation_steps=args.accum_steps, max_seq_len=args.seq_len,
+        optimizer="adamw", scheduler="cosine", learning_rate=args.lr, epochs=args.epochs,
+        use_compile=(not args.no_compile), num_workers=args.num_workers,
+        log_interval=args.log_interval, eval_interval=args.eval_interval,
+        save_interval=args.save_interval, resume=(not args.no_resume),
+    )
+    run_sft(
+        mcfg, cfg, ckpt_path=args.ckpt, tokenizer_path=args.tokenizer,
+        log_dir=args.log_dir, use_think_template=(not args.no_think_template),
+        max_steps=args.max_steps, no_save=args.no_save,
+    )
+
+
+if __name__ == "__main__":
+    main()
