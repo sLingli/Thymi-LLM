@@ -191,6 +191,7 @@ def run_sft(
             nonlocal last_saved_step
             if no_save:
                 return
+            t_sv = time.perf_counter()
             payload = {
                 "model": unwrap_model(model).state_dict(),
                 "optimizer": optimizer.state_dict(),
@@ -199,14 +200,25 @@ def run_sft(
                 "elapsed_seconds": total_elapsed_s(), "model_cfg": asdict(model_cfg),
             }
             atomic_save(payload, last_ckpt_path)
+            save_s = time.perf_counter() - t_sv
             last_saved_step = global_step
-            print(f"  [{tag}断点已保存] step={global_step:,}, samples={cur_samples:,}", flush=True)
+            print(f"  [{tag}断点已保存] step={global_step:,}, samples={cur_samples:,}, 耗时={save_s:.1f}s", flush=True)
+            log_metric({
+                "event": "sft_checkpoint", "tag": tag, "step": global_step,
+                "samples_consumed": cur_samples, "elapsed_s": round(total_elapsed_s(), 1),
+                "save_s": round(save_s, 2),
+            })
 
         # 开局考一次 SFT 验证集（看微调前的起点）
         if val_loader is not None and global_step == 0:
             v_loss, v_s = evaluate_sft(model, val_loader, device, amp_dtype, use_amp)
-            print(f"  [SFT 开局验证] step 0  val_loss={v_loss:.4f}  val_ppl={math.exp(min(20.0, v_loss)):.2f}  ({v_s:.1f}s)", flush=True)
-            log_metric({"event": "sft_eval", "step": 0, "val_loss": round(v_loss, 5), "val_s": round(v_s, 2)})
+            v_ppl = math.exp(min(20.0, v_loss))
+            print(f"  [SFT 开局验证] step 0  val_loss={v_loss:.4f}  val_ppl={v_ppl:.2f}  ({v_s:.1f}s)", flush=True)
+            log_metric({
+                "event": "sft_eval", "step": 0, "val_loss": round(v_loss, 5),
+                "val_ppl": round(v_ppl, 2), "val_s": round(v_s, 2),
+                "elapsed_s": round(total_elapsed_s(), 1),
+            })
 
         model.train()
         stop_early = False
@@ -276,16 +288,21 @@ def run_sft(
                             avg_loss = w_loss / max(1, w_steps)
                             ppl = math.exp(min(20.0, avg_loss))
                             ans_tps = w_ans_toks / dt
+                            vram_peak = torch.cuda.max_memory_allocated() / (1024 ** 3) if device.startswith("cuda") else 0.0
+                            vram_str = f" | vram_peak={vram_peak:.1f}G" if device.startswith("cuda") else ""
+                            elapsed_now = total_elapsed_s()
                             print(
                                 f"step {global_step:>5}/{total_steps} | loss={avg_loss:.4f} ppl={ppl:>6.2f} | "
-                                f"lr={lr:.2e} gnorm={w_gnorm/w_steps:.2f} | ans_tok/s={ans_tps/1e3:.1f}k | {fmt_duration(total_elapsed_s())}",
+                                f"lr={lr:.2e} gnorm={w_gnorm/w_steps:.2f} | ans_tok/s={ans_tps/1e3:.1f}k{vram_str} | {fmt_duration(elapsed_now)}",
                                 flush=True,
                             )
                             log_metric({
                                 "event": "sft", "epoch": epoch, "step": global_step,
                                 "loss": round(avg_loss, 5), "ppl": round(ppl, 2), "lr": lr,
                                 "grad_norm": round(w_gnorm / w_steps, 4),
-                                "ans_tok_per_s": round(ans_tps, 1), "elapsed_s": round(total_elapsed_s(), 1),
+                                "ans_tok_per_s": round(ans_tps, 1),
+                                "vram_peak_gb": round(vram_peak, 3),
+                                "elapsed_s": round(elapsed_now, 1),
                             })
                             w_steps, w_loss, w_gnorm, w_ans_toks = 0, 0.0, 0.0, 0
                             t_window = time.perf_counter()
@@ -294,9 +311,14 @@ def run_sft(
                         did_pause = False
                         if val_loader is not None and cfg.eval_interval > 0 and global_step % cfg.eval_interval == 0:
                             v_loss, v_s = evaluate_sft(model, val_loader, device, amp_dtype, use_amp)
+                            v_ppl = math.exp(min(20.0, v_loss))
                             improved = v_loss < best_val_loss
-                            print(f"  [SFT 验证] step {global_step:>5}  val_loss={v_loss:.4f}  val_ppl={math.exp(min(20.0, v_loss)):.2f}  ({v_s:.1f}s){' ★ 新低!' if improved else ''}", flush=True)
-                            log_metric({"event": "sft_eval", "step": global_step, "val_loss": round(v_loss, 5), "is_best": improved, "val_s": round(v_s, 2)})
+                            print(f"  [SFT 验证] step {global_step:>5}  val_loss={v_loss:.4f}  val_ppl={v_ppl:.2f}  ({v_s:.1f}s){' ★ 新低!' if improved else ''}", flush=True)
+                            log_metric({
+                                "event": "sft_eval", "step": global_step, "val_loss": round(v_loss, 5),
+                                "val_ppl": round(v_ppl, 2), "is_best": improved, "val_s": round(v_s, 2),
+                                "elapsed_s": round(total_elapsed_s(), 1),
+                            })
                             if improved:
                                 best_val_loss = v_loss
                                 if not no_save:
@@ -326,8 +348,13 @@ def run_sft(
         final_val = None
         if val_loader is not None and global_step != last_eval_step:
             final_val, v_s = evaluate_sft(model, val_loader, device, amp_dtype, use_amp)
-            print(f"\n  [SFT 最终验证] step {global_step:,}  val_loss={final_val:.4f}  val_ppl={math.exp(min(20.0, final_val)):.2f}  ({v_s:.1f}s)")
-            log_metric({"event": "sft_eval_final", "step": global_step, "val_loss": round(final_val, 5), "val_s": round(v_s, 2)})
+            final_ppl = math.exp(min(20.0, final_val))
+            print(f"\n  [SFT 最终验证] step {global_step:,}  val_loss={final_val:.4f}  val_ppl={final_ppl:.2f}  ({v_s:.1f}s)")
+            log_metric({
+                "event": "sft_eval_final", "step": global_step, "val_loss": round(final_val, 5),
+                "val_ppl": round(final_ppl, 2), "val_s": round(v_s, 2),
+                "elapsed_s": round(total_elapsed_s(), 1),
+            })
             if final_val < best_val_loss:
                 best_val_loss = final_val
                 if not no_save:

@@ -175,9 +175,10 @@ def run_pretrain(
         model = torch.compile(raw_model) if use_compile else raw_model
 
         print("=" * 74)
-        print(f"  Thymi-2 现代预训练 | {device} ({gpu_name}) | opt={cfg.optimizer} | sched={cfg.scheduler}")
-        print(f"  参数量: {n_params/1e6:.2f}M | compile={use_compile} | ckpt_stride={model_cfg.checkpoint_stride}")
-        print(f"  样本块: {len(dataset):,} × {cfg.max_seq_len} tok | 总步数: {total_steps:,} | 续训步: {global_step:,}")
+        print(f"  Thymi-2 现代预训练 | 启动: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        print(f"  设备: {device} ({gpu_name}, {vram_total_gb:.1f}GB, {gpu_peak_tflops:.0f} TF) | opt={cfg.optimizer} | sched={cfg.scheduler}")
+        print(f"  参数量: {n_params/1e6:.2f}M | lr={cfg.learning_rate:.2e} | bs={cfg.batch_size}×{cfg.accumulation_steps} | compile={use_compile} | ckpt_stride={model_cfg.checkpoint_stride}")
+        print(f"  样本块: {len(dataset):,} × {cfg.max_seq_len} tok | 总步数: {total_steps:,} | 续训步: {global_step:,} | val_bpt={val_bpt:.3f}")
         print("=" * 74)
 
         os.makedirs(cfg.out_dir, exist_ok=True)
@@ -187,9 +188,12 @@ def run_pretrain(
         log_metric({
             "event": "run_start", "gpu": gpu_name, "vram_total_gb": round(vram_total_gb, 2),
             "params": n_params, "optimizer": cfg.optimizer, "scheduler": cfg.scheduler,
+            "lr": cfg.learning_rate, "seq_len": cfg.max_seq_len,
             "use_compile": use_compile, "checkpoint_stride": model_cfg.checkpoint_stride,
             "batch_size": cfg.batch_size, "accum_steps": cfg.accumulation_steps,
             "total_steps": total_steps, "resume_step": global_step,
+            "tokens_seen": tokens_seen, "val_bytes_per_token": round(val_bpt, 5),
+            "model_cfg": asdict(model_cfg),
         })
 
         def total_elapsed_s() -> float:
@@ -213,17 +217,29 @@ def run_pretrain(
                 "model_cfg": asdict(model_cfg),
             }
             atomic_save(payload, last_ckpt_path)
+            save_s = time.perf_counter() - t_sv
             last_saved_step = global_step
-            print(f"  [{tag}断点已保存] step={global_step:,}, samples={cur_samples:,}, 耗时={time.perf_counter()-t_sv:.1f}s", flush=True)
+            print(f"  [{tag}断点已保存] step={global_step:,}, samples={cur_samples:,}, 耗时={save_s:.1f}s", flush=True)
+            log_metric({
+                "event": "checkpoint", "tag": tag, "step": global_step,
+                "samples_consumed": cur_samples, "tokens_seen": tokens_seen,
+                "elapsed_s": round(total_elapsed_s(), 1), "save_s": round(save_s, 2),
+            })
 
 
         # 开局验证一次
         if val_loader is not None and global_step == 0:
             v_loss, v_s = evaluate(model, val_loader, device, amp_dtype, use_amp)
+            v_ppl = math.exp(min(20.0, v_loss))
             v_bpb = compute_bpb(v_loss, val_bpt)
             bpb_str = f"  val_bpb={v_bpb:.4f}" if v_bpb > 0 else ""
-            print(f"  [开局验证] step 0  val_loss={v_loss:.4f}  val_ppl={math.exp(min(20.0, v_loss)):.1f}{bpb_str}  ({v_s:.1f}s)", flush=True)
-            log_metric({"event": "eval", "step": 0, "tokens_seen": 0, "val_loss": round(v_loss, 5), "val_bpb": round(v_bpb, 5), "val_s": round(v_s, 2)})
+            print(f"  [开局验证] step 0  val_loss={v_loss:.4f}  val_ppl={v_ppl:.1f}{bpb_str}  ({v_s:.1f}s)", flush=True)
+            log_metric({
+                "event": "eval", "step": 0, "tokens_seen": 0,
+                "val_loss": round(v_loss, 5), "val_ppl": round(v_ppl, 2),
+                "val_bpb": round(v_bpb, 5), "val_s": round(v_s, 2),
+                "elapsed_s": round(total_elapsed_s(), 1),
+            })
 
         model.train()
         stop_early = False
@@ -295,36 +311,40 @@ def run_pretrain(
                         s_loss.zero_()
                         s_toks, s_samples, micro_count = 0, 0, 0
 
-                        if global_step % cfg.log_interval == 0 or global_step == 1:
+                        if (cfg.log_interval > 0 and global_step % cfg.log_interval == 0) or global_step == 1:
                             dt = max(1e-4, time.perf_counter() - t_window)
                             tps = w_toks / dt
+                            step_ms = (dt / max(1, w_steps)) * 1000.0
                             avg_loss = w_loss / max(1, w_steps)
                             ppl = math.exp(min(20.0, avg_loss))
+                            clip_pct = w_clip / max(1, w_steps) * 100.0
                             data_pct = min(100.0, w_data_t / dt * 100.0)
                             mfu_pct = (6.0 * n_params * tps / (gpu_peak_tflops * 1e12) * 100.0) if gpu_peak_tflops > 0 else 0.0
-                            vram_live = torch.cuda.memory_allocated() / (1024 ** 3) if device == "cuda" else 0.0
-                            vram_peak = torch.cuda.max_memory_allocated() / (1024 ** 3) if device == "cuda" else 0.0
+                            vram_live = torch.cuda.memory_allocated() / (1024 ** 3) if device.startswith("cuda") else 0.0
+                            vram_peak = torch.cuda.max_memory_allocated() / (1024 ** 3) if device.startswith("cuda") else 0.0
+                            vram_str = f" vram={vram_live:.1f}/{vram_peak:.1f}G" if device.startswith("cuda") else ""
+                            elapsed_now = total_elapsed_s()
                             print(
                                 f"step {global_step:>6}/{total_steps} | loss={avg_loss:.4f} ppl={ppl:>6.1f} | "
-                                f"lr={lr:.2e} gnorm={w_gnorm/w_steps:.2f}(max {w_gmax:.2f}) | "
-                                f"{tps/1e3:>5.1f}k tok/s mfu={mfu_pct:>4.1f}% data={data_pct:>4.1f}% pad=0.0% | "
-                                f"seen={tokens_seen/1e9:.3f}B | {fmt_duration(total_elapsed_s())}",
+                                f"lr={lr:.2e} gnorm={w_gnorm/w_steps:.2f}(max {w_gmax:.2f}, clip {clip_pct:>3.0f}%) | "
+                                f"{tps/1e3:>5.1f}k tok/s mfu={mfu_pct:>4.1f}% data={data_pct:>4.1f}% pad=0.0% {step_ms:>5.0f}ms/st | "
+                                f"seen={tokens_seen/1e9:.3f}B{vram_str} | {fmt_duration(elapsed_now)}",
                                 flush=True,
                             )
                             log_metric({
                                 "event": "train", "epoch": epoch, "step": global_step,
                                 "loss": round(avg_loss, 5), "ppl": round(ppl, 2), "lr": lr,
                                 "grad_norm_avg": round(w_gnorm / w_steps, 4), "grad_norm_max": round(w_gmax, 4),
-                                "clip_pct": round(w_clip / w_steps * 100.0, 1),
+                                "clip_pct": round(clip_pct, 1),
                                 "tok_per_s": round(tps, 1), "mfu_pct": round(mfu_pct, 2),
                                 "data_wait_pct": round(data_pct, 2), "pad_waste_pct": 0.0,
+                                "step_ms": round(step_ms, 1),
                                 "tokens_seen": tokens_seen, "samples_consumed": committed_samples,
                                 "vram_live_gb": round(vram_live, 3), "vram_peak_gb": round(vram_peak, 3),
-                                "elapsed_s": round(total_elapsed_s(), 1),
+                                "elapsed_s": round(elapsed_now, 1),
                             })
-                            if global_step % cfg.log_interval == 0 or global_step == 1:
-                                w_steps, w_loss, w_toks, w_gnorm, w_gmax, w_clip, w_data_t = 0, 0.0, 0, 0.0, 0.0, 0, 0.0
-                                t_window = time.perf_counter()
+                            w_steps, w_loss, w_toks, w_gnorm, w_gmax, w_clip, w_data_t = 0, 0.0, 0, 0.0, 0.0, 0, 0.0
+                            t_window = time.perf_counter()
 
                         t_pause = time.perf_counter()
                         did_pause = False
@@ -371,10 +391,16 @@ def run_pretrain(
         final_val = None
         if val_loader is not None and global_step != last_eval_step:
             final_val, v_s = evaluate(model, val_loader, device, amp_dtype, use_amp)
+            final_ppl = math.exp(min(20.0, final_val))
             final_bpb = compute_bpb(final_val, val_bpt)
             bpb_str = f"  val_bpb={final_bpb:.4f}" if final_bpb > 0 else ""
-            print(f"\n  [最终验证] step {global_step:,}  val_loss={final_val:.4f}  val_ppl={math.exp(min(20.0, final_val)):.2f}{bpb_str}  ({v_s:.1f}s)")
-            log_metric({"event": "eval_final", "step": global_step, "tokens_seen": tokens_seen, "val_loss": round(final_val, 5), "val_bpb": round(final_bpb, 5), "val_s": round(v_s, 2)})
+            print(f"\n  [最终验证] step {global_step:,}  val_loss={final_val:.4f}  val_ppl={final_ppl:.2f}{bpb_str}  ({v_s:.1f}s)")
+            log_metric({
+                "event": "eval_final", "step": global_step, "tokens_seen": tokens_seen,
+                "val_loss": round(final_val, 5), "val_ppl": round(final_ppl, 2),
+                "val_bpb": round(final_bpb, 5), "val_s": round(v_s, 2),
+                "elapsed_s": round(total_elapsed_s(), 1),
+            })
             if final_val < best_val_loss:
                 best_val_loss = final_val
                 if not no_save:
