@@ -46,7 +46,21 @@ def test_rope():
     assert torch.allclose(q_full[:, :, 7:8, :], q_pos7, atol=1e-5)
     assert torch.allclose(k_full[:, :, 7:8, :], k_pos7, atol=1e-5)
 
-    print("✅ Thymi-2 RoPE 全部 4 项体检通过！")
+    # ---- 5. 非法参数拦截：奇数 rotary_dim / 非正维度必须报错 ----
+    for bad_dim, bad_len in [(5, 16), (0, 16), (-4, 16), (32, 0)]:
+        try:
+            precompute_rope(rotary_dim=bad_dim, max_seq_len=bad_len)
+            raise AssertionError(f"应当拦截非法参数: rotary_dim={bad_dim}, max_seq_len={bad_len}")
+        except ValueError:
+            pass
+
+    # ---- 6. 纯 bf16 输入（含 cos/sin）也按 fp32 旋转再回转 bf16，保长误差受控 ----
+    q_bf_out, k_bf_out = apply_rotary_pos_emb(q_bf16, k_bf16, cos[:16].to(torch.bfloat16), sin[:16].to(torch.bfloat16))
+    assert q_bf_out.dtype == torch.bfloat16 and k_bf_out.dtype == torch.bfloat16
+    assert torch.equal(q_bf_out[..., 32:], q_bf16[..., 32:])
+    assert torch.allclose(q_bf_out.float().norm(dim=-1), q_bf16.float().norm(dim=-1), atol=5e-2)
+
+    print("✅ Thymi-2 RoPE 全部 6 项体检通过！")
 
 
 if __name__ == "__main__":

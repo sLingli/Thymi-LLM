@@ -47,7 +47,30 @@ def test_attention():
     assert k_cache.shape == (2, cfg.n_kv_heads, 12, cfg.head_dim)
     assert v_cache.shape == (2, cfg.n_kv_heads, 12, cfg.head_dim)
 
-    print("✅ Thymi-2 Gated GQA Attention + SDPA + KV Cache 全部 4 项硬核体检通过！")
+    # ---- 5. 多轮/分块续写（past_kv 非空且 T_q > 1）：绝不泄露未来信息，且与整句前向完全等价 ----
+    out_pre, kv_pre = attn(x[:, :5], (cos[:5], sin[:5]), past_kv=None, use_cache=True)
+    out_chunk, _ = attn(x[:, 5:12], (cos[5:12], sin[5:12]), past_kv=kv_pre, use_cache=True)
+    out_chunk_mod, _ = attn(x_mod[:, 5:12], (cos[5:12], sin[5:12]), past_kv=kv_pre, use_cache=True)
+    # x_mod 改动了全局 pos 8..11（即新块内 pos 3..6），新块内 pos 0..2（全局 5..7）必须丝毫不变！
+    assert torch.allclose(out_chunk[:, :3, :], out_chunk_mod[:, :3, :], atol=1e-5), (
+        f"past_kv + T_q>1 泄露未来信息！最大误差={(out_chunk[:, :3, :] - out_chunk_mod[:, :3, :]).abs().max().item()}"
+    )
+    out_two_stage = torch.cat([out_pre, out_chunk], dim=1)
+    assert torch.allclose(out_two_stage, out1, atol=1e-4), (
+        f"past_kv + T_q>1 与整句前向不一致！最大误差={(out_two_stage - out1).abs().max().item()}"
+    )
+
+    # ---- 6. use_qk_norm=False 真实生效，且未用属性已清理 ----
+    assert not hasattr(attn, "scaling") and not hasattr(attn, "is_causal")
+    cfg_no_qk = ModelConfig(dim=128, n_layers=2, n_heads=4, n_kv_heads=2, max_seq_len=64, use_qk_norm=False)
+    attn_no_qk = Attention(cfg_no_qk).eval()
+    assert isinstance(attn_no_qk.q_norm, torch.nn.Identity)
+    assert isinstance(attn_no_qk.k_norm, torch.nn.Identity)
+    assert sum(p.numel() for p in attn_no_qk.parameters()) == sum(p.numel() for p in attn.parameters()) - 2 * cfg.head_dim
+    out_no_qk, _ = attn_no_qk(x, (cos[:12], sin[:12]))
+    assert out_no_qk.shape == x.shape
+
+    print("✅ Thymi-2 Gated GQA Attention + SDPA + KV Cache 全部 6 项硬核体检通过！")
 
 
 if __name__ == "__main__":

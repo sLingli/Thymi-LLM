@@ -25,7 +25,18 @@ def test_rmsnorm():
     out_bf16 = norm(x_bf16)
     assert out_bf16.dtype == torch.bfloat16, f"精度偷变了: {out_bf16.dtype}"
 
-    print("✅ Thymi_RMSNorm 全部 4 项体检通过！")
+    # 5. 标准（非零中心）RMSNorm 开关：初始 weight=1，填 2.0 后 RMS 应为 2.0（不是 3.0）
+    norm_std = Thymi_RMSNorm(dim=64, eps=0.0, zero_centered=False)
+    assert torch.allclose(norm_std.weight, torch.ones_like(norm_std.weight))
+    rms_std = norm_std(x).pow(2).mean(-1).sqrt()
+    assert torch.allclose(rms_std, torch.ones_like(rms_std), atol=1e-5)
+    with torch.no_grad():
+        norm_std.weight.fill_(2.0)
+    rms_std2 = norm_std(x).pow(2).mean(-1).sqrt()
+    assert torch.allclose(rms_std2, torch.full_like(rms_std2, 2.0), atol=1e-5)
+    assert norm_std(x_bf16).dtype == torch.bfloat16
+
+    print("✅ Thymi_RMSNorm 全部 5 项体检通过！")
 
 if __name__ == "__main__":
     test_rmsnorm()

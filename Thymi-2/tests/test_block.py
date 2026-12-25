@@ -62,7 +62,23 @@ def test_decoder_layer():
         assert p.grad is not None, f"{name} 断梯了（没有梯度）！"
         assert torch.isfinite(p.grad).all(), f"{name} 梯度炸了！"
 
-    print("✅ DecoderLayer 全部 4 项硬核体检通过！")
+    # ---- 5. 分块续写（Prefill 4 + Chunk 4）等价性 & 非零中心/无 QK-Norm 配置 ----
+    layer.eval()
+    out_p4, kv4 = layer(x[:, :4], (cos[:4], sin[:4]), past_kv=None, use_cache=True)
+    out_c4, _ = layer(x[:, 4:8], (cos[4:8], sin[4:8]), past_kv=kv4, use_cache=True)
+    assert torch.allclose(torch.cat([out_p4, out_c4], dim=1), out_full, atol=1e-4)
+
+    cfg_alt = ModelConfig(
+        dim=128, n_layers=2, n_heads=4, n_kv_heads=2, max_seq_len=64,
+        zero_centered_norm=False, use_qk_norm=False,
+    )
+    layer_alt = DecoderLayer(cfg_alt).eval()
+    assert not layer_alt.attn_norm.zero_centered and not layer_alt.ffn_norm.zero_centered
+    assert isinstance(layer_alt.attention.q_norm, torch.nn.Identity)
+    out_alt, _ = layer_alt(x, (cos[:8], sin[:8]))
+    assert out_alt.shape == x.shape and torch.isfinite(out_alt).all()
+
+    print("✅ DecoderLayer 全部 5 项硬核体检通过！")
 
 
 if __name__ == "__main__":
