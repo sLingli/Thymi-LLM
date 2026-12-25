@@ -1,6 +1,7 @@
 import os
 import json
 import math
+import time
 import torch
 from torch.utils.data import Sampler
 
@@ -10,12 +11,26 @@ class Tee:
         self.streams = streams
 
     def write(self, data):
-        for s in self.streams:
-            s.write(data)
+        for i, s in enumerate(self.streams):
+            try:
+                s.write(data)
+            except OSError:
+                if i == 0:
+                    raise
+        return len(data)
 
     def flush(self):
-        for s in self.streams:
-            s.flush()
+        for i, s in enumerate(self.streams):
+            try:
+                s.flush()
+            except OSError:
+                if i == 0:
+                    raise
+
+    def __getattr__(self, name):
+        if self.streams:
+            return getattr(self.streams[0], name)
+        raise AttributeError(name)
 
 class ResumableRandomSampler(Sampler):
 
@@ -27,18 +42,74 @@ class ResumableRandomSampler(Sampler):
     def __iter__(self):
         g = torch.Generator()
         g.manual_seed(self.seed)
-        perm = torch.randperm(self.data_len, generator=g).tolist()
-        return iter(perm[self.start_index:])
+        dtype = torch.int32 if self.data_len <= 0x7FFFFFFF else torch.int64
+        perm = torch.randperm(self.data_len, generator=g, dtype=dtype)[self.start_index:]
+        chunk_size = 65536
+        n = perm.numel()
+        for start in range(0, n, chunk_size):
+            yield from perm[start : start + chunk_size].tolist()
 
     def __len__(self):
         return max(0, self.data_len - self.start_index)
 
-def atomic_save(obj, path: str) -> None:
-
+def atomic_save(obj, path: str, backup: bool = False, retries: int = 3) -> None:
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     tmp = path + ".tmp"
-    torch.save(obj, tmp)
-    os.replace(tmp, path)
+    bak = path + ".bak"
+    max_attempts = max(1, int(retries))
+
+    for attempt in range(max_attempts):
+        moved_to_bak = False
+        try:
+            with open(tmp, "wb") as f:
+                torch.save(obj, f)
+                f.flush()
+                os.fsync(f.fileno())
+            if backup and os.path.exists(path):
+                os.replace(path, bak)
+                moved_to_bak = True
+            os.replace(tmp, path)
+            return
+        except OSError:
+            if moved_to_bak and (not os.path.exists(path)) and os.path.exists(bak):
+                try:
+                    os.replace(bak, path)
+                except OSError:
+                    pass
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+            if attempt + 1 >= max_attempts:
+                raise
+            time.sleep(0.5 * (2 ** attempt))
+        except BaseException:
+            if moved_to_bak and (not os.path.exists(path)) and os.path.exists(bak):
+                try:
+                    os.replace(bak, path)
+                except OSError:
+                    pass
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+            raise
+
+def sanitize_json(obj):
+    """递归将 NaN / Inf 转为 None，保证 json.dumps(..., allow_nan=False) 产出合法 RFC-8259 JSON"""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [sanitize_json(v) for v in obj]
+    return obj
+
+def has_nonfinite_params(model: torch.nn.Module) -> bool:
+    """检查模型参数是否含 NaN/Inf，防污染权重覆盖断点"""
+    return any(not torch.isfinite(p).all().item() for p in model.parameters())
 
 def fmt_duration(seconds: float) -> str:
     s = max(0, int(seconds))

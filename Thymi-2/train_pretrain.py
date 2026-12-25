@@ -15,7 +15,7 @@ from tqdm import tqdm
 from config.thymi_config import ModelConfig, TrainConfig
 from data.dataset import PretrainBinDataset
 from model.thymi import ThymiModel
-from optim import build_optimizer, get_lr, set_lr
+from optim import build_optimizer, get_lr, patch_optimizer_fused, set_lr
 from tools.train_utils import (
     ResumableRandomSampler,
     Tee,
@@ -23,7 +23,9 @@ from tools.train_utils import (
     compute_bpb,
     detect_gpu_peak_tflops,
     fmt_duration,
+    has_nonfinite_params,
     load_bytes_per_token,
+    sanitize_json,
     setup_cuda_perf,
     unwrap_model,
 )
@@ -87,31 +89,48 @@ def run_pretrain(
     torch.manual_seed(cfg.seed)
 
     device = cfg.device if torch.cuda.is_available() else "cpu"
-    use_amp = (device == "cuda") and (cfg.dtype in ("bfloat16", "float16"))
-    amp_dtype = torch.bfloat16 if cfg.dtype == "bfloat16" else torch.float16
-    gpu_name = torch.cuda.get_device_name(0) if device == "cuda" else "CPU"
-    gpu_peak_tflops = detect_gpu_peak_tflops(gpu_name) if device == "cuda" else 0.0
+    use_cuda = str(device).startswith("cuda")
+    dev_idx = None
+    if use_cuda:
+        dev_obj = torch.device(device)
+        dev_idx = dev_obj.index if dev_obj.index is not None else torch.cuda.current_device()
+        if cfg.dtype == "float16":
+            raise ValueError("train_pretrain.py 暂未启用 GradScaler，不支持 float16 训练，请改用 bfloat16 或 float32。")
+        if cfg.dtype == "bfloat16" and not torch.cuda.is_bf16_supported():
+            raise ValueError(
+                f"当前 GPU ({torch.cuda.get_device_name(dev_idx)}) 不支持原生 bfloat16，请切换 A100/L4 或改用 float32。"
+            )
+    use_amp = use_cuda and (cfg.dtype == "bfloat16")
+    amp_dtype = torch.bfloat16
+    gpu_name = torch.cuda.get_device_name(dev_idx) if use_cuda else "CPU"
+    gpu_peak_tflops = detect_gpu_peak_tflops(gpu_name) if use_cuda else 0.0
     vram_total_gb = (
-        torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
-        if device == "cuda" else 0.0
+        torch.cuda.get_device_properties(dev_idx).total_memory / (1024 ** 3)
+        if use_cuda else 0.0
     )
 
     os.makedirs(log_dir, exist_ok=True)
     log_mode = "a" if cfg.resume else "w"
     orig_stdout = sys.stdout
-    _log_file = open(os.path.join(log_dir, "train_pretrain.log"), log_mode, encoding="utf-8", buffering=1)
-    metrics_path = os.path.join(log_dir, "metrics.jsonl")
-    _metrics_file = open(metrics_path, log_mode, encoding="utf-8", buffering=1)
-    sys.stdout = Tee(orig_stdout, _log_file)
-
+    _log_file = None
+    _metrics_file = None
     dataset = None
     val_dataset = None
 
     def log_metric(record: dict) -> None:
         record["ts"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        _metrics_file.write(json.dumps(record, ensure_ascii=False) + "\n")
+        if _metrics_file is not None:
+            try:
+                _metrics_file.write(json.dumps(sanitize_json(record), ensure_ascii=False, allow_nan=False) + "\n")
+            except OSError:
+                pass
 
     try:
+        _log_file = open(os.path.join(log_dir, "train_pretrain.log"), log_mode, encoding="utf-8", buffering=1)
+        metrics_path = os.path.join(log_dir, "metrics.jsonl")
+        _metrics_file = open(metrics_path, log_mode, encoding="utf-8", buffering=1)
+        sys.stdout = Tee(orig_stdout, _log_file)
+
         # 1. 造原始模型 + 优化器（先加载断点，最后再包 torch.compile！）
         raw_model = ThymiModel(model_cfg).to(device)
         n_params = raw_model.count_parameters()
@@ -131,17 +150,20 @@ def run_pretrain(
                     val_subset,
                     batch_size=cfg.batch_size,
                     shuffle=False,
-                    num_workers=min(2, cfg.num_workers) if device == "cuda" else 0,
-                    pin_memory=(device == "cuda"),
+                    num_workers=min(2, cfg.num_workers) if use_cuda else 0,
+                    pin_memory=use_cuda,
                 )
 
-        # 3. 计算总步数
+        # 3. 计算全量总步数（--max-steps 仅作早停上限，不改写总步数以保证分段续训 LR 连续！）
         assert len(dataset) > 0, "训练集为空（.bin 长度不足 seq_len + 1）！"
+        eff_batch = cfg.batch_size * cfg.accumulation_steps
+        assert len(dataset) >= eff_batch, (
+            f"训练集样本块数 ({len(dataset)}) 小于单步等效批大小 "
+            f"batch_size×accumulation_steps ({cfg.batch_size}×{cfg.accumulation_steps}={eff_batch})，无法完成 1 个优化步！"
+        )
         micro_per_epoch = len(dataset) // cfg.batch_size
-        steps_per_epoch = max(1, micro_per_epoch // cfg.accumulation_steps)
+        steps_per_epoch = micro_per_epoch // cfg.accumulation_steps
         total_steps = steps_per_epoch * cfg.epochs
-        if max_steps > 0:
-            total_steps = min(total_steps, max_steps)
 
         # 4. 检查真断点续训
         last_ckpt_path = os.path.join(cfg.out_dir, "pretrain_last.pt")
@@ -153,25 +175,26 @@ def run_pretrain(
 
         if cfg.resume and os.path.exists(last_ckpt_path):
             print(f"  [续训] 从 CPU 安全加载真断点：{last_ckpt_path}")
-            ckpt = torch.load(last_ckpt_path, map_location="cpu")
+            ckpt = torch.load(last_ckpt_path, map_location="cpu", weights_only=True)
             raw_model.load_state_dict(ckpt["model"])
+            patch_optimizer_fused(ckpt["optimizer"], use_cuda)
             optimizer.load_state_dict(ckpt["optimizer"])
             start_epoch = int(ckpt.get("epoch", 1))
             global_step = int(ckpt.get("step", 0))
             start_sample_idx = int(ckpt.get("samples_consumed", 0))
-            for g in optimizer.param_groups:
-                if "fused" in g:
-                    g["fused"] = device.startswith("cuda")
+            ckpt_seed = ckpt.get("seed")
+            if ckpt_seed is not None and int(ckpt_seed) != cfg.seed:
+                print(f"  [警告] 续训 seed 不一致（断点={ckpt_seed}, 当前={cfg.seed}），采样序列可能偏移！")
             tokens_seen = int(ckpt.get("tokens_seen", 0))
             best_val_loss = float(ckpt.get("best_val_loss", float("inf")))
             prior_elapsed_s = float(ckpt.get("elapsed_seconds", 0.0))
             del ckpt
             gc.collect()
-            if device == "cuda":
+            if use_cuda:
                 torch.cuda.empty_cache()
 
         # 5. 在 GPU 上开启 torch.compile（断点已安全灌入 raw_model）
-        use_compile = cfg.use_compile and (device == "cuda")
+        use_compile = cfg.use_compile and use_cuda
         model = torch.compile(raw_model) if use_compile else raw_model
 
         print("=" * 74)
@@ -203,9 +226,13 @@ def run_pretrain(
             nonlocal last_saved_step
             if no_save:
                 return
+            unwrapped = unwrap_model(model)
+            if has_nonfinite_params(unwrapped):
+                print(f"  [熔断警告] 检测到模型参数含 NaN/Inf，拒绝写入{tag}断点！", flush=True)
+                return
             t_sv = time.perf_counter()
             payload = {
-                "model": unwrap_model(model).state_dict(),
+                "model": unwrapped.state_dict(),
                 "optimizer": optimizer.state_dict(),
                 "epoch": cur_epoch,
                 "step": global_step,
@@ -216,7 +243,7 @@ def run_pretrain(
                 "seed": cfg.seed,
                 "model_cfg": asdict(model_cfg),
             }
-            atomic_save(payload, last_ckpt_path)
+            atomic_save(payload, last_ckpt_path, backup=True)
             save_s = time.perf_counter() - t_sv
             last_saved_step = global_step
             print(f"  [{tag}断点已保存] step={global_step:,}, samples={cur_samples:,}, 耗时={save_s:.1f}s", flush=True)
@@ -227,9 +254,9 @@ def run_pretrain(
             })
 
 
-        # 开局验证一次
+        # 开局验证一次（用 unwrap_model 防评估尾批触发重编译）
         if val_loader is not None and global_step == 0:
-            v_loss, v_s = evaluate(model, val_loader, device, amp_dtype, use_amp)
+            v_loss, v_s = evaluate(unwrap_model(model), val_loader, device, amp_dtype, use_amp)
             v_ppl = math.exp(min(20.0, v_loss))
             v_bpb = compute_bpb(v_loss, val_bpt)
             bpb_str = f"  val_bpb={v_bpb:.4f}" if v_bpb > 0 else ""
@@ -243,12 +270,15 @@ def run_pretrain(
 
         model.train()
         stop_early = False
+        aborted_nan = False
+        consec_nan_steps = 0
+        MAX_CONSEC_NAN = 10
         cur_epoch = start_epoch
         committed_samples = start_sample_idx
 
         try:
             for epoch in range(start_epoch, cfg.epochs + 1):
-                if global_step >= total_steps:
+                if global_step >= total_steps or (max_steps > 0 and global_step >= max_steps):
                     break
                 cur_epoch = epoch
                 epoch_start_idx = start_sample_idx if epoch == start_epoch else 0
@@ -259,8 +289,8 @@ def run_pretrain(
                     dataset,
                     batch_size=cfg.batch_size,
                     sampler=sampler,
-                    num_workers=cfg.num_workers if device == "cuda" else 0,
-                    pin_memory=(device == "cuda"),
+                    num_workers=cfg.num_workers if use_cuda else 0,
+                    pin_memory=use_cuda,
                     drop_last=True,
                 )
 
@@ -290,6 +320,37 @@ def run_pretrain(
 
                     if micro_count == cfg.accumulation_steps:
                         gnorm = float(torch.nn.utils.clip_grad_norm_(raw_model.parameters(), cfg.grad_clip))
+                        loss_finite = bool(torch.isfinite(s_loss).item())
+                        step_loss = float(s_loss.item()) / cfg.accumulation_steps if loss_finite else float("nan")
+                        if (not loss_finite) or (not math.isfinite(gnorm)):
+                            optimizer.zero_grad(set_to_none=True)
+                            committed_samples += s_samples
+                            consec_nan_steps += 1
+                            s_loss.zero_()
+                            s_toks, s_samples, micro_count = 0, 0, 0
+                            print(
+                                f"  [NaN/Inf 熔断跳过] step={global_step} loss={step_loss} gnorm={gnorm} "
+                                f"(连续 {consec_nan_steps}/{MAX_CONSEC_NAN})",
+                                flush=True,
+                            )
+                            log_metric({
+                                "event": "nan_skip", "epoch": epoch, "step": global_step,
+                                "loss": step_loss, "grad_norm": gnorm,
+                                "consec_nan_steps": consec_nan_steps,
+                                "elapsed_s": round(total_elapsed_s(), 1),
+                            })
+                            if consec_nan_steps >= MAX_CONSEC_NAN:
+                                print(
+                                    f"  [NaN/Inf 连续 {MAX_CONSEC_NAN} 步熔断] 安全中止训练且禁止保存污染权重！",
+                                    flush=True,
+                                )
+                                aborted_nan = True
+                                stop_early = True
+                                break
+                            t_iter = time.perf_counter()
+                            continue
+
+                        consec_nan_steps = 0
                         lr = get_lr(
                             global_step, total_steps, cfg.learning_rate,
                             cfg.warmup_ratio, cfg.decay_ratio, scheduler=cfg.scheduler,
@@ -303,7 +364,7 @@ def run_pretrain(
                         committed_samples += s_samples
 
                         w_steps += 1
-                        w_loss += s_loss.item() / cfg.accumulation_steps
+                        w_loss += step_loss
                         w_toks += s_toks
                         w_gnorm += gnorm
                         w_gmax = max(w_gmax, gnorm)
@@ -320,9 +381,9 @@ def run_pretrain(
                             clip_pct = w_clip / max(1, w_steps) * 100.0
                             data_pct = min(100.0, w_data_t / dt * 100.0)
                             mfu_pct = (6.0 * n_params * tps / (gpu_peak_tflops * 1e12) * 100.0) if gpu_peak_tflops > 0 else 0.0
-                            vram_live = torch.cuda.memory_allocated() / (1024 ** 3) if device.startswith("cuda") else 0.0
-                            vram_peak = torch.cuda.max_memory_allocated() / (1024 ** 3) if device.startswith("cuda") else 0.0
-                            vram_str = f" vram={vram_live:.1f}/{vram_peak:.1f}G" if device.startswith("cuda") else ""
+                            vram_live = torch.cuda.memory_allocated(dev_idx) / (1024 ** 3) if use_cuda else 0.0
+                            vram_peak = torch.cuda.max_memory_allocated(dev_idx) / (1024 ** 3) if use_cuda else 0.0
+                            vram_str = f" vram={vram_live:.1f}/{vram_peak:.1f}G" if use_cuda else ""
                             elapsed_now = total_elapsed_s()
                             print(
                                 f"step {global_step:>6}/{total_steps} | loss={avg_loss:.4f} ppl={ppl:>6.1f} | "
@@ -349,10 +410,10 @@ def run_pretrain(
                         t_pause = time.perf_counter()
                         did_pause = False
                         if val_loader is not None and cfg.eval_interval > 0 and global_step % cfg.eval_interval == 0:
-                            v_loss, v_s = evaluate(model, val_loader, device, amp_dtype, use_amp)
+                            v_loss, v_s = evaluate(unwrap_model(model), val_loader, device, amp_dtype, use_amp)
                             v_ppl = math.exp(min(20.0, v_loss))
                             v_bpb = compute_bpb(v_loss, val_bpt)
-                            improved = v_loss < best_val_loss
+                            improved = math.isfinite(v_loss) and (v_loss < best_val_loss)
                             bpb_str = f"  val_bpb={v_bpb:.4f}" if v_bpb > 0 else ""
                             print(f"  [验证] step {global_step:>6}  val_loss={v_loss:.4f}  val_ppl={v_ppl:.2f}{bpb_str}  ({v_s:.1f}s){' ★ 新低!' if improved else ''}", flush=True)
                             log_metric({
@@ -363,7 +424,7 @@ def run_pretrain(
                             })
                             if improved:
                                 best_val_loss = v_loss
-                                if not no_save:
+                                if not no_save and not has_nonfinite_params(unwrap_model(model)):
                                     atomic_save(unwrap_model(model).state_dict(), best_ckpt_path)
                             last_eval_step = global_step
                             did_pause = True
@@ -384,13 +445,28 @@ def run_pretrain(
                 if stop_early:
                     break
         except KeyboardInterrupt:
-            print("\n  [捕获 Ctrl+C] 正在紧急保存真断点...")
-            save_resume_checkpoint(cur_epoch, committed_samples, tag="紧急")
-            return {"step": global_step, "tokens_seen": tokens_seen, "best_val_loss": best_val_loss}
+            if global_step != last_saved_step and not aborted_nan:
+                print("\n  [捕获 Ctrl+C] 正在紧急保存真断点...")
+                save_resume_checkpoint(cur_epoch, committed_samples, tag="紧急")
+            else:
+                print("\n  [捕获 Ctrl+C] 当前断点已是最新，跳过重复保存。")
+            return {
+                "step": global_step, "tokens_seen": tokens_seen,
+                "best_val_loss": best_val_loss, "final_val_loss": None,
+            }
+
+        if aborted_nan:
+            return {
+                "step": global_step,
+                "tokens_seen": tokens_seen,
+                "best_val_loss": best_val_loss,
+                "final_val_loss": None,
+                "aborted_nan": True,
+            }
 
         final_val = None
         if val_loader is not None and global_step != last_eval_step:
-            final_val, v_s = evaluate(model, val_loader, device, amp_dtype, use_amp)
+            final_val, v_s = evaluate(unwrap_model(model), val_loader, device, amp_dtype, use_amp)
             final_ppl = math.exp(min(20.0, final_val))
             final_bpb = compute_bpb(final_val, val_bpt)
             bpb_str = f"  val_bpb={final_bpb:.4f}" if final_bpb > 0 else ""
@@ -401,12 +477,12 @@ def run_pretrain(
                 "val_bpb": round(final_bpb, 5), "val_s": round(v_s, 2),
                 "elapsed_s": round(total_elapsed_s(), 1),
             })
-            if final_val < best_val_loss:
+            if math.isfinite(final_val) and final_val < best_val_loss:
                 best_val_loss = final_val
-                if not no_save:
+                if not no_save and not has_nonfinite_params(unwrap_model(model)):
                     atomic_save(unwrap_model(model).state_dict(), best_ckpt_path)
 
-        if not no_save:
+        if not no_save and not has_nonfinite_params(unwrap_model(model)):
             if global_step != last_saved_step:
                 save_resume_checkpoint(cur_epoch, committed_samples, tag="收尾")
             atomic_save(unwrap_model(model).state_dict(), final_ckpt_path)
@@ -418,13 +494,13 @@ def run_pretrain(
             "final_val_loss": final_val,
         }
     finally:
-        if dataset is not None:
-            dataset.close()
-        if val_dataset is not None:
-            val_dataset.close()
         sys.stdout = orig_stdout
-        _log_file.close()
-        _metrics_file.close()
+        for res in (dataset, val_dataset, _log_file, _metrics_file):
+            if res is not None:
+                try:
+                    res.close()
+                except Exception:
+                    pass
 
 
 def main():

@@ -1,8 +1,9 @@
 import copy
 import torch
+import torch.nn as nn
 from config.thymi_config import ModelConfig, TrainConfig
 from model.thymi import ThymiModel
-from optim import Muon, MultiOptimizer, build_optimizer, get_lr, set_lr
+from optim import Muon, MultiOptimizer, build_optimizer, get_lr, patch_optimizer_fused, set_lr
 
 
 def test_lr_schedulers():
@@ -90,7 +91,57 @@ def test_adamw_vs_muon_and_checkpoint():
     )
 
 
+def test_scheduler_and_optimizer_guards():
+    # 1. warmup + decay > total_steps 时 WSD 分母按实际剩余步归一化，且未知 scheduler 抛 ValueError
+    lr = 1e-3
+    mid = get_lr(75, 100, lr, warmup_ratio=0.5, decay_ratio=0.8, min_lr_ratio=0.1, scheduler="wsd")
+    assert abs(mid - (lr + lr * 0.1) / 2) < 1e-7, f"重叠 WSD 退火中点不对: {mid}"
+    try:
+        get_lr(0, 100, lr, scheduler="unknown")
+        raise AssertionError("未知 scheduler 未抛 ValueError")
+    except ValueError:
+        pass
+
+    # 2. layers.* 中的 3D 参数不误入 Muon；无 layers.* 的模型不因空 Muon 崩溃
+    class MixedDimModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = nn.ModuleList([nn.Conv1d(4, 4, kernel_size=3, bias=False), nn.Linear(4, 4, bias=False)])
+            self.head = nn.Linear(4, 4, bias=False)
+
+    mixed = MixedDimModel()
+    opt_mixed = build_optimizer(mixed, TrainConfig(optimizer="muon"), device="cpu")
+    muon_ids = {id(p) for g in opt_mixed.optimizers[0].param_groups for p in g["params"]}
+    assert id(mixed.layers[0].weight) not in muon_ids, "3D Conv1d 权重误入 Muon！"
+    assert id(mixed.layers[1].weight) in muon_ids, "2D Linear 权重未进入 Muon！"
+
+    no_layers = nn.Sequential(nn.Linear(8, 8))
+    opt_nl = build_optimizer(no_layers, TrainConfig(optimizer="muon"), device="cpu")
+    assert len(opt_nl.optimizers) == 1 and isinstance(opt_nl.optimizers[0], torch.optim.AdamW)
+
+    # 3. MultiOptimizer.load_state_dict 键/长度校验 + patch_optimizer_fused
+    bad_sd = opt_nl.optimizers[0].state_dict()
+    try:
+        opt_mixed.load_state_dict(bad_sd)
+        raise AssertionError("错配单优化器 state_dict 未被拦截")
+    except ValueError:
+        pass
+    try:
+        opt_mixed.load_state_dict({"optimizers": [bad_sd]})
+        raise AssertionError("子优化器数量不匹配未被拦截")
+    except ValueError:
+        pass
+
+    sd_multi = opt_mixed.state_dict()
+    patch_optimizer_fused(sd_multi, True)
+    assert all(g["fused"] is True for g in sd_multi["optimizers"][1]["param_groups"] if "fused" in g)
+    patch_optimizer_fused(sd_multi, False)
+    assert all(g["fused"] is False for g in sd_multi["optimizers"][1]["param_groups"] if "fused" in g)
+    print("✅ 4. 调度器边界、3D/空层 Muon 路由、MultiOptimizer 校验与 fused 修正全通过！")
+
+
 if __name__ == "__main__":
     test_lr_schedulers()
     test_param_groups()
     test_adamw_vs_muon_and_checkpoint()
+    test_scheduler_and_optimizer_guards()

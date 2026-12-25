@@ -10,6 +10,8 @@ def get_lr(
     min_lr_ratio: float = 0.1,
     scheduler: str = "wsd",
 ) -> float:
+    if scheduler not in ("wsd", "cosine"):
+        raise ValueError(f"不支持的学习率调度器: {scheduler}（可选 'wsd' 或 'cosine'）")
     min_lr = lr * min_lr_ratio
     warmup_steps = int(total_steps * warmup_ratio)
     if warmup_steps > 0 and step < warmup_steps:
@@ -26,7 +28,8 @@ def get_lr(
     decay_start = max(warmup_steps, total_steps - decay_steps)
     if step < decay_start:
         return lr
-    progress = (step - decay_start) / decay_steps
+    actual_decay_steps = max(1, total_steps - decay_start)
+    progress = (step - decay_start) / actual_decay_steps
     return min_lr + 0.5 * (lr - min_lr) * (1.0 + math.cos(math.pi * progress))
 
 
@@ -107,8 +110,29 @@ class MultiOptimizer:
         return {"optimizers": [opt.state_dict() for opt in self.optimizers]}
 
     def load_state_dict(self, state_dict):
-        for opt, sd in zip(self.optimizers, state_dict["optimizers"]):
+        if not isinstance(state_dict, dict) or "optimizers" not in state_dict:
+            raise ValueError("MultiOptimizer 断点格式不匹配（缺少 'optimizers' 键，可能与单优化器断点混用）")
+        sub_sds = state_dict["optimizers"]
+        if not isinstance(sub_sds, list) or len(sub_sds) != len(self.optimizers):
+            raise ValueError(
+                f"MultiOptimizer 子优化器数量不匹配: 当前={len(self.optimizers)}, 断点={len(sub_sds) if isinstance(sub_sds, list) else type(sub_sds).__name__}"
+            )
+        for opt, sd in zip(self.optimizers, sub_sds):
             opt.load_state_dict(sd)
+
+
+def patch_optimizer_fused(state_dict: dict, use_fused: bool) -> None:
+    """在 optimizer.load_state_dict 前修正断点 param_groups 的 fused 标志，避免 step 张量滞留错误设备"""
+    if not isinstance(state_dict, dict):
+        return
+    if "optimizers" in state_dict and isinstance(state_dict["optimizers"], list):
+        for sub_sd in state_dict["optimizers"]:
+            patch_optimizer_fused(sub_sd, use_fused)
+        return
+    for g in state_dict.get("param_groups", []):
+        if isinstance(g, dict) and "fused" in g:
+            g["fused"] = bool(use_fused)
+
 
 def build_optimizer(model, cfg, device: str = "cpu"):
     """
@@ -116,7 +140,7 @@ def build_optimizer(model, cfg, device: str = "cpu"):
       - "adamw": Fused AdamW + betas=(0.9, 0.95) + 1D(wd=0) / 2D(wd=0.1) 分组
       - "muon" : 隐藏层 2D 矩阵走 Muon，词表 + 1D Norm 走 Fused AdamW
     """
-    use_fused = (device == "cuda")
+    use_fused = str(device).startswith("cuda")
     opt_name = cfg.optimizer.lower()
 
     if opt_name == "adamw":
@@ -135,6 +159,8 @@ def build_optimizer(model, cfg, device: str = "cpu"):
         ]
         # 过滤空组，防止某些极简测试模型没有 1D 参数时报错
         param_groups = [g for g in param_groups if g["params"]]
+        if not param_groups:
+            raise ValueError("模型没有可训练参数，无法构建 AdamW 优化器")
         return torch.optim.AdamW(
             param_groups,
             lr=cfg.learning_rate,
@@ -149,31 +175,40 @@ def build_optimizer(model, cfg, device: str = "cpu"):
                 continue
             # 去掉 torch.compile 可能自动加的前缀 "_orig_mod."，防分错篮子！
             clean_name = name.removeprefix("_orig_mod.")
-            if p.ndim >= 2 and clean_name.startswith("layers."):
+            if p.ndim == 2 and clean_name.startswith("layers."):
                 muon_params.append(p)
             elif p.ndim >= 2:
                 adam_decay.append(p)
             else:
                 adam_no_decay.append(p)
 
-        muon_opt = Muon(
-            muon_params,
-            lr=cfg.learning_rate,
-            momentum=0.95,
-            weight_decay=cfg.weight_decay,
-        )
+        optimizers = []
+        if muon_params:
+            optimizers.append(
+                Muon(
+                    muon_params,
+                    lr=cfg.learning_rate,
+                    momentum=0.95,
+                    weight_decay=cfg.weight_decay,
+                )
+            )
         adam_groups = [
             {"params": adam_decay, "weight_decay": cfg.weight_decay},
             {"params": adam_no_decay, "weight_decay": 0.0},
         ]
         adam_groups = [g for g in adam_groups if g["params"]]
-        adam_opt = torch.optim.AdamW(
-            adam_groups,
-            lr=cfg.learning_rate,
-            betas=cfg.betas,
-            fused=use_fused,
-        )
-        return MultiOptimizer([muon_opt, adam_opt])
+        if adam_groups:
+            optimizers.append(
+                torch.optim.AdamW(
+                    adam_groups,
+                    lr=cfg.learning_rate,
+                    betas=cfg.betas,
+                    fused=use_fused,
+                )
+            )
+        if not optimizers:
+            raise ValueError("模型没有可训练参数，无法构建 Muon 优化器")
+        return MultiOptimizer(optimizers)
 
     else:
         raise ValueError(f"不支持的优化器: {cfg.optimizer}（可选 'adamw' 或 'muon'）")
