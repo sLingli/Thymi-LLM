@@ -1,7 +1,10 @@
 import argparse
+import gc
 import json
 import os
+import random
 import time
+import urllib.request
 import numpy as np
 
 # 5 源黄金多元配方（全部 100% 公开免授权、支持 Parquet 流式直读，主字段均为 "text"）
@@ -21,6 +24,9 @@ SOURCES = [
         "kwargs": {},
         "ratio": 0.30,
         "chars_per_tok": 2.0,
+        # 单文件 1.16GB / num_row_groups=1 / 解压 2.23GB，走 PyArrow ParquetFile.iter_batches
+        # 避开 datasets.ParquetFileFormat.to_batches 在 >2GiB 单 RowGroup 上的数十 GB 内存爆炸！
+        "direct_parquet_dir": "data",
     },
     {
         "name": "wiki_zh",
@@ -61,6 +67,92 @@ def clean_doc(text: str, min_chars: int = 80, max_chars: int = 50000) -> str | N
     return text
 
 
+def _get_hf_headers() -> dict:
+    tok = os.environ.get("HF_TOKEN", "").strip()
+    if not tok:
+        return {}
+    if not tok.isascii():
+        print("[警告] 检测到 HF_TOKEN 包含非 ASCII 字符（疑似未替换占位符），已自动忽略并以匿名模式拉取。", flush=True)
+        return {}
+    return {"Authorization": f"Bearer {tok}"}
+
+
+def _open_direct_parquet_stream(
+    src: dict,
+    min_chars: int = 80,
+    max_chars: int = 50000,
+    shuffle_seed: int | None = None,
+    max_retries: int = 8,
+    max_backoff: float = 60.0,
+):
+    """低内存直读超大单 RowGroup Parquet 分片（恒定 ~2.1 GB 内存，彻底避开 datasets C++ 内存爆炸）"""
+    import fsspec
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    repo = src["repo"]
+    subdir = src.get("direct_parquet_dir", "data").strip("/")
+    name = src.get("name", repo)
+    endpoint = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
+    headers = _get_hf_headers()
+
+    tree_url = f"{endpoint}/api/datasets/{repo}/tree/main/{subdir}" if subdir else f"{endpoint}/api/datasets/{repo}/tree/main"
+    req = urllib.request.Request(tree_url, headers=headers)
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        entries = json.loads(resp.read().decode("utf-8"))
+    shards = sorted(e["path"] for e in entries if e.get("path", "").endswith(".parquet"))
+    if not shards:
+        raise RuntimeError(f"数据源 {name} 在 {tree_url} 下未找到任何 .parquet 分片！")
+    if shuffle_seed is not None:
+        random.Random(shuffle_seed).shuffle(shards)
+
+    for shard_idx, shard_path in enumerate(shards):
+        url = f"{endpoint}/datasets/{repo}/resolve/main/{shard_path}"
+        row_offset = 0
+        retries = 0
+        while True:
+            try:
+                open_kw = {"headers": headers} if headers else {}
+                with fsspec.open(url, "rb", **open_kw) as f:
+                    pf = pq.ParquetFile(f)
+                    seen_in_shard = 0
+                    for batch in pf.iter_batches(batch_size=512, columns=["text"]):
+                        texts = batch.column(0).to_pylist()
+                        n_b = len(texts)
+                        if seen_in_shard + n_b <= row_offset:
+                            seen_in_shard += n_b
+                            continue
+                        start_i = max(0, row_offset - seen_in_shard)
+                        for raw_text in texts[start_i:]:
+                            row_offset += 1
+                            retries = 0
+                            doc = clean_doc(raw_text, min_chars=min_chars, max_chars=max_chars)
+                            if doc is not None:
+                                yield doc
+                        seen_in_shard += n_b
+                break
+            except Exception as e:
+                retries += 1
+                if retries > max_retries:
+                    print(
+                        f"\n[错误] 数据源 {name} 分片 {shard_idx}/{len(shards)} ({shard_path}) "
+                        f"连续重试 {max_retries} 次仍失败 ({type(e).__name__}: {e})。",
+                        flush=True,
+                    )
+                    raise
+                wait = min(max_backoff, float(2 ** (retries - 1)))
+                print(
+                    f"\n[重试 {retries}/{max_retries}] 数据源 {name} ({shard_path}) 遇到临时异常 "
+                    f"({type(e).__name__}: {e})，{wait:.1f}s 后从分片第 {row_offset:,} 行续连...",
+                    flush=True,
+                )
+                if wait > 0:
+                    time.sleep(wait)
+            finally:
+                gc.collect()
+                pa.default_memory_pool().release_unused()
+
+
 def open_hf_stream(
     src: dict,
     min_chars: int = 80,
@@ -72,6 +164,17 @@ def open_hf_stream(
     _loader=None,
 ):
     """打开单个 HF Parquet 流，支持仅读 text 列、轻量化分片混洗与指数退避断线重连"""
+    if _loader is None and src.get("direct_parquet_dir"):
+        yield from _open_direct_parquet_stream(
+            src,
+            min_chars=min_chars,
+            max_chars=max_chars,
+            shuffle_seed=shuffle_seed,
+            max_retries=max_retries,
+            max_backoff=max_backoff,
+        )
+        return
+
     if _loader is None:
         from datasets import load_dataset
         loader = load_dataset
@@ -391,6 +494,10 @@ def main():
     args = parse_args()
     if args.hf_mirror:
         os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
+    tok = os.environ.get("HF_TOKEN", "")
+    if tok and not tok.isascii():
+        print("[警告] 检测到 HF_TOKEN 包含非 ASCII 字符（疑似占位符），已自动清除并回退匿名模式。", flush=True)
+        os.environ.pop("HF_TOKEN", None)
 
     if args.mode == "tokenizer-sample":
         # 用独立 seed=123 缓冲混洗，避免与 pretrain-bin 的 val.bin 头部 100% 重叠及维基老词条 ID 偏置
