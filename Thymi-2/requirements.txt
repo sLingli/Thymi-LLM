@@ -1,9 +1,11 @@
 # Colab 环境已预装带 CUDA 的新版 PyTorch，只需补装分词器与流式数据集库：
-#   pip install -q tokenizers datasets
+#   pip install -q "tokenizers>=0.19" "datasets>=2.20"
 # 注意：Thymi-2 使用 PyTorch 原生 SDPA enable_gqa=True 与 torch.compile，要求 PyTorch >= 2.5
+# 传递依赖说明：datasets 会自动安装 pyarrow 与 huggingface-hub 以支持 HF Parquet 流式读取
 torch>=2.5
 tokenizers>=0.19
 datasets>=2.20
 numpy>=1.26
 tqdm>=4.66
-matplotlib>=3.8
+# 可选：离线绘制训练曲线 / 可视化分析时按需安装
+# matplotlib>=3.8

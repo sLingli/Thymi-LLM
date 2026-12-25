@@ -20,6 +20,7 @@ ENV/
 #  —— 几百 MB 到几 GB，git 存不下，用网盘或 HuggingFace 传
 # ============================================================
 ckpt/
+Thymi-2/ckpt/
 *.pth
 *.pt
 *.safetensors
@@ -33,6 +34,7 @@ FirstLLM/data/raw/
 FirstLLM/data/processed/
 FirstLLM_100M_Colab/data/raw/
 FirstLLM_100M_Colab/data/processed/
+Thymi-2/data/processed/
 
 
 # ============================================================
@@ -40,6 +42,7 @@ FirstLLM_100M_Colab/data/processed/
 # ============================================================
 FirstLLM/logs/
 FirstLLM_100M_Colab/logs/
+Thymi-2/logs/
 *.log
 !FirstLLM_100M_Colab/results/*.log
 .mypy_cache/
