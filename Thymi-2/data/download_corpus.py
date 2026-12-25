@@ -66,12 +66,12 @@ def open_hf_stream(
     min_chars: int = 80,
     max_chars: int = 50000,
     shuffle_seed: int | None = None,
-    shuffle_buffer: int = 2000,
+    shuffle_buffer: int = 64,
     max_retries: int = 8,
     max_backoff: float = 60.0,
     _loader=None,
 ):
-    """打开单个 HF Parquet 流，支持缓冲混洗与指数退避断线重连（ds.skip 精准续读）"""
+    """打开单个 HF Parquet 流，支持仅读 text 列、轻量化分片混洗与指数退避断线重连"""
     if _loader is None:
         from datasets import load_dataset
         loader = load_dataset
@@ -79,11 +79,23 @@ def open_hf_stream(
         loader = _loader
 
     def _build_ds():
-        if src["config"] is not None:
-            ds = loader(src["repo"], src["config"], split="train", streaming=True, **src["kwargs"])
-        else:
-            ds = loader(src["repo"], split="train", streaming=True, **src["kwargs"])
-        if shuffle_seed is not None:
+        kw = dict(src["kwargs"])
+        try:
+            if src["config"] is not None:
+                ds = loader(src["repo"], src["config"], split="train", streaming=True, columns=["text"], **kw)
+            else:
+                ds = loader(src["repo"], split="train", streaming=True, columns=["text"], **kw)
+        except (TypeError, ValueError):
+            if src["config"] is not None:
+                ds = loader(src["repo"], src["config"], split="train", streaming=True, **kw)
+            else:
+                ds = loader(src["repo"], split="train", streaming=True, **kw)
+        if hasattr(ds, "select_columns"):
+            try:
+                ds = ds.select_columns(["text"])
+            except Exception:
+                pass
+        if shuffle_seed is not None and shuffle_buffer > 0:
             ds = ds.shuffle(seed=shuffle_seed, buffer_size=shuffle_buffer)
         return ds
 
@@ -130,9 +142,9 @@ def sample_for_tokenizer(
     streams: dict,
     sources: list,
     out_jsonl: str,
-    target_docs: int = 40_000,
+    target_docs: int = 30_000,
     max_chars: int = 4_000,
-    max_bytes: int = 200_000_000,
+    max_bytes: int = 100_000_000,
     allow_short: bool = False,
 ) -> dict:
     """模式 1：按 5 源黄金比例抽取混合文本样本（限单条字符与总字节上限防中文 BPE OOM）"""
@@ -174,7 +186,7 @@ def sample_for_tokenizer(
                 counts[name] += 1
                 total += 1
                 total_bytes += len(doc.encode("utf-8"))
-                if total % 10_000 == 0:
+                if total % 5_000 == 0:
                     print(
                         f"  [分词样本] {total:,}/{target_docs:,} 条 | "
                         f"{total_bytes/1e6:.1f} MB | 耗时 {time.time()-t0:.1f}s | {counts}",
@@ -360,9 +372,10 @@ def parse_args():
     parser = argparse.ArgumentParser(description="Thymi-2 五源多元预训练语料流式构建工具")
     parser.add_argument("--mode", type=str, required=True, choices=["tokenizer-sample", "pretrain-bin"])
     parser.add_argument("--sample-out", type=str, default="data/processed/tok_sample.jsonl")
-    parser.add_argument("--sample-docs", type=int, default=40_000, help="分词器抽样条数上限（默认 40k 防中文 BPE OOM）")
+    parser.add_argument("--sample-docs", type=int, default=30_000, help="分词器抽样条数上限（默认 30k 兼容 12GB CPU）")
     parser.add_argument("--sample-max-chars", type=int, default=4_000, help="分词器单条最大字符数")
-    parser.add_argument("--sample-max-bytes", type=int, default=200_000_000, help="分词器抽样总 UTF-8 字节上限（默认 ~200MB）")
+    parser.add_argument("--sample-max-bytes", type=int, default=100_000_000, help="分词器抽样总 UTF-8 字节上限（默认 ~100MB，兼容 12GB 标准 CPU）")
+    parser.add_argument("--shuffle-buffer", type=int, default=64, help="单流混洗缓冲条数（默认 64，已全局打乱 Parquet 分片且极省内存；0=关闭）")
     parser.add_argument("--tokenizer", type=str, default="tokenizer/tokenizer.json")
     parser.add_argument("--out-train", type=str, default="data/processed/pretrain.bin")
     parser.add_argument("--out-val", type=str, default="data/processed/val.bin")
@@ -382,7 +395,12 @@ def main():
     if args.mode == "tokenizer-sample":
         # 用独立 seed=123 缓冲混洗，避免与 pretrain-bin 的 val.bin 头部 100% 重叠及维基老词条 ID 偏置
         streams = {
-            s["name"]: open_hf_stream(s, max_chars=args.sample_max_chars, shuffle_seed=123 + i)
+            s["name"]: open_hf_stream(
+                s,
+                max_chars=args.sample_max_chars,
+                shuffle_seed=123 + i,
+                shuffle_buffer=args.shuffle_buffer,
+            )
             for i, s in enumerate(SOURCES)
         }
         sample_for_tokenizer(
@@ -399,7 +417,12 @@ def main():
 
         tokenizer = Tokenizer.from_file(args.tokenizer)
         streams = {
-            s["name"]: open_hf_stream(s, max_chars=50000, shuffle_seed=42 + i)
+            s["name"]: open_hf_stream(
+                s,
+                max_chars=50000,
+                shuffle_seed=42 + i,
+                shuffle_buffer=args.shuffle_buffer,
+            )
             for i, s in enumerate(SOURCES)
         }
         # 先从同一批混洗流的头部物理切出独立验证集，再继续往后拉 10B 训练集（保证零重叠！）

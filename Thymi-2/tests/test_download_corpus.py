@@ -180,9 +180,10 @@ def test_download_corpus_offline():
     try:
         sys.argv = ["download_corpus.py", "--mode", "tokenizer-sample"]
         args = parse_args()
-        assert args.sample_docs == 40_000
+        assert args.sample_docs == 30_000
         assert args.sample_max_chars == 4_000
-        assert args.sample_max_bytes == 200_000_000
+        assert args.sample_max_bytes == 100_000_000
+        assert args.shuffle_buffer == 64
         assert args.allow_short is False
     finally:
         sys.argv = old_argv
