@@ -21,23 +21,39 @@ def test_tokenizer():
     ] * 5  # 重复几遍让常见词达到词频
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        # 1. 造一个临时 jsonl（故意夹一条坏 JSON 测容错跳过）
+        # 1. 造一个临时 jsonl（故意夹坏 JSON、非 dict、text=None、空串测容错跳过）
         jsonl_path = os.path.join(tmpdir, "mini.jsonl")
         with open(jsonl_path, "w", encoding="utf-8") as f:
             f.write("{这不是合法json\n")
+            f.write("[1, 2, 3]\n")
+            f.write("null\n")
+            f.write(json.dumps({"text": None}) + "\n")
+            f.write(json.dumps({"text": ""}) + "\n")
             for s in samples:
                 f.write(json.dumps({"text": s}, ensure_ascii=False) + "\n")
 
-        # 验 read_texts 跳过坏行 + max_samples 精准截断
+        # 验 read_texts 跳过坏行 + max_samples=0 空返回 + max_samples=3 精准截断
+        assert list(read_texts(jsonl_path, max_samples=0)) == [], "max_samples=0 应返回空！"
         subset = list(read_texts(jsonl_path, max_samples=3))
         assert len(subset) == 3 and subset[0] == samples[0], "read_texts 容错或截断有误！"
 
-        # 2. 训一个迷你 512 词表分词器并存盘
+        # 2. 验 save_and_test 先断言再原子存盘（断言失败时绝不写坏 tokenizer.json！）
+        bad_dir = os.path.join(tmpdir, "bad_tok")
+        untrained = build_tokenizer()
+        try:
+            save_and_test(untrained, bad_dir)
+            raise AssertionError("未训练坏分词器不应通过 save_and_test！")
+        except AssertionError:
+            pass
+        assert not os.path.exists(os.path.join(bad_dir, "tokenizer.json")), "校验失败不应落盘坏 tokenizer.json！"
+
+        # 3. 训一个迷你 512 词表分词器并原子存盘
         tok = build_tokenizer()
         train(tok, read_texts(jsonl_path), vocab_size=512, min_frequency=2)
         save_and_test(tok, tmpdir)
+        assert not os.path.exists(os.path.join(tmpdir, "tokenizer.json.tmp")), "原子保存残留 .tmp！"
 
-        # 3. 重载存盘文件，验收 5 大核心契约
+        # 4. 重载存盘文件，验收 5 大核心契约
         reloaded = Tokenizer.from_file(os.path.join(tmpdir, "tokenizer.json"))
 
         # (a) 8 个 Special Token 的 ID 严格锁死为 0..7

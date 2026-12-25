@@ -30,13 +30,21 @@ PRETOKENIZE_PATTERN = (
     )
 
 def read_texts(jsonl_path: str, max_samples: int | None = None):
+    if max_samples is not None and max_samples <= 0:
+        return
     count = 0
     with open(jsonl_path, "r", encoding="utf-8") as f:
         for line in f:
             try:
-                yield json.loads(line)["text"]
-            except (json.JSONDecodeError, KeyError):
+                obj = json.loads(line)
+            except json.JSONDecodeError:
                 continue
+            if not isinstance(obj, dict):
+                continue
+            text = obj.get("text")
+            if not isinstance(text, str) or not text:
+                continue
+            yield text
             count += 1
             if max_samples is not None and count >= max_samples:
                 break
@@ -64,13 +72,12 @@ def train(tokenizer: Tokenizer, texts, vocab_size: int, length: int = None, min_
     tokenizer.train_from_iterator(texts, trainer=trainer, length=length)
 
 def save_and_test(tokenizer: Tokenizer, save_dir: str) -> None:
-    
-    os.makedirs(save_dir, exist_ok=True)
-    tokenizer.save(os.path.join(save_dir, "tokenizer.json"))
 
     special_ids = {t: tokenizer.token_to_id(t) for t in SPECIAL_TOKENS}
     print(f"词表大小：{tokenizer.get_vocab_size()}")
     print(f"Special IDs：{special_ids}")
+    for idx, t in enumerate(SPECIAL_TOKENS):
+        assert special_ids[t] == idx, f"Special Token {t} 的 ID 错位：期望 {idx}，实际 {special_ids[t]}"
 
     test_text = (
         "<|im_start|>assistant\n<think>\n"
@@ -84,6 +91,20 @@ def save_and_test(tokenizer: Tokenizer, save_dir: str) -> None:
     print(f"数字切分抽查：{tokenizer.encode('2026').tokens}")
     assert decoded == test_text, f"编解码未无损还原！\n原文: {test_text!r}\n还原: {decoded!r}"
     print("✅ 综合无损编解码验证通过！")
+
+    os.makedirs(save_dir, exist_ok=True)
+    out_path = os.path.join(save_dir, "tokenizer.json")
+    tmp_path = out_path + ".tmp"
+    try:
+        tokenizer.save(tmp_path)
+        os.replace(tmp_path, out_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
 
 def main():
 
