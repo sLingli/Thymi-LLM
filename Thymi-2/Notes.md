@@ -541,3 +541,49 @@ $$\text{每步有效 Tokens} = \text{batch\_size} \times \text{accumulation\_ste
   - 10B 规模采样：`ResumableRandomSampler(4_882_812, seed=42)` 耗时 **`0.22s`**、Python 堆峰值 **`2.62 MB`**（较原 `223.5 MB` 降低 **`98.8%`**）；
   - `colab_train.ipynb`：nbformat 4.4 / 8 cells JSON 合法、7 个代码单元去 magic 后 AST 全通过，Cell 2/4/5 内核零 `torch` 导入、Cell 3 零 `| tee`、Cell 5/7 `flush_and_unmount` 严格先于 `unassign`。
 
+
+---
+
+2026/12/25
+### 16. Colab 10B 实战排雷全记录 & L4 同卡首测战报（`Thymi-2` 正式点火）
+
+在真正把 10B 语料管线与 `Thymi-2 (120.94M)` 推上 Google Colab 真机实战的过程中，接连踩中并根治了 5 个只有**真网 + 真 Colab 容器**才会暴露的底层工程坑，同时拿下了二代在 L4 上的首份满血实测数据：
+
+#### 16.1 实战排雷 5 连击
+
+1. **旧版 30 万长文中文 BPE 现场 OOM-Kill（退出码 137）**
+   - **现象**：浏览器误用旧版 Cell 3（30 万条 × 最长 5 万字）在 83 GB 内存的 A100 上把 Rust `BpeTrainer` 打爆强杀，且旧版 `!python ... | tee` 吞掉了 137 退出码。
+   - **根治**：将抽样默认收紧至 `--sample-docs 30000 --sample-max-chars 4000 --sample-max-bytes 100000000`（~100 MB UTF-8 封顶，实收 `20,587` 条），在 51 GB 高 RAM CPU 上不到 2 分钟丝滑训完 32k 词表（`0..7` 特殊符零错位、`2026` 单数字切分、无损往返通过、平均 **`4.457 bytes/tok`**）。
+2. **`opencsg/chinese-cosmopedia` 超大单 RowGroup Parquet 触发 `datasets` 51 GB 瞬间内存爆炸（`exit=-9`）**
+   - **现象**：切到 51 GB 高 RAM CPU（`0.26` 点/小时）后，`download_corpus.py` 在吐出第 1 批进度前就被内核 `SIGKILL (-9)` 秒杀，甚至因 1~2 秒内瞬间被杀回收导致 Colab 5 秒监控折线图依然平贴在 `1.7 GB`。
+   - **根因实锤**：经远程逐源内存画像发现，`opencsg/chinese-cosmopedia` 单片 Parquet 压缩 **`1.16 GB`**、解压 **`2.23 GB`**（超 2 GiB 32-bit Arrow 字符串偏移上限）且 **`num_row_groups = 1`**（269,551 行塞在同一块）；`datasets` 底层 `pyarrow.dataset.ParquetFileFormat.to_batches()` 默认 `batch_size = row_groups[0].num_rows`，触发数十 GB C++ 级内存爆炸。
+   - **根治（`223c186` & `5f64b21`）**：
+     - 为 `cosmopedia_zh` 新增 `_open_direct_parquet_stream()`，改用 `fsspec + pyarrow.parquet.ParquetFile.iter_batches(batch_size=512, columns=['text'])` 直读 + 分片级确定性洗牌 + 行级断点退避重连 + 每片 `pa.default_memory_pool().release_unused()`（在 7.7 GB VPS 实测 5 源真流稳态 RSS 仅 **`2.10 GB`**）；
+     - 常规流 `shuffle_buffer` 从 `2000 → 64`（仍全局打乱 Parquet 分片顺序，缓冲内存降 31 倍）并加 `columns=['text']` 下推；同时自动拦截误填的非 ASCII `HF_TOKEN` 占位符。
+   - **10B 备料战果**：用 51 GB 高 RAM CPU 仅花 **`~0.9` 计算单元**、约 2.5 小时零中断拉完 **`10,000,000,744` Tokens**（`8,371,511` 篇完整长文、`44.57 GB` UTF-8、`18.63 GiB uint16 .bin`），5 源配比精确到小数点后四位——`edu_zh 35.0001%` / `cosmopedia_zh 29.9999%` / `wiki_zh 5.0000%` / `code 14.9999%` / `math 15.0000%`；独立头部 `val.bin` `4,096,444` tok（`4.550 bytes/tok`），经 `drive.flush_and_unmount()` 完整冷备至 Google Drive（后续换卡只需 ~2 分钟秒拷）。
+3. **VPS `google-colab-cli` 高阶 GPU 固定 30 秒 `HTTP 503` vs 网页端路由差异**
+   - **实测**：在 `la-vps-01` 上通过 `gcloud ADC`（`--auth=adc`，避开无头 Ubuntu 缺桌面 keyring 存不住 OAuth token 的问题）申请 **CPU 2 秒即就绪**，但申请 `A100 / G4 / L4` 均卡满 30.3 秒返回 `HTTP 503`（`colab-cli` 旧 `/tun/m/assign` 接口与浏览器网页端走不同后端通道与超时策略）。
+   - **纪律**：切忌对 503 写死循环重试（易触发 Google `outcome: 5` 账号风控）；直接用浏览器端 Colab Pro 的 **后台运行（Background Execution）** 点火后合盖挂机即可，稳定且零风控。
+4. **Jupyter/Colab 中 `subprocess.run` / 未捕获 `stdout` 的 `Popen` 静默吞输出（`e997389`）**
+   - **现象**：Cell 4 跑 `subprocess.run(...)` 时子进程把 `stdout` 写到容器隐藏终端 fd 1 而不刷到浏览器格子，导致 4~6 分钟全程空白看似卡死（实际已在正常写 `logs/probe/train_pretrain.log`）。
+   - **根治**：Cell 1/2 显式捕获打印；Cell 4 改用 `run_stream()` 逐行转发；Cell 5 改用 **双管并发**（后台线程实时转发 `stdout` 到页面 + 主线程实时转发并去 `\r` 归档 `stderr` 到 `logs/train_stderr.log`），彻底兼顾实时可见与防管道死锁。
+5. **Jupyter 顶层 `nonlocal` 作用域报错 & 校验方式升级（`39cf376`）**
+   - **现象**：`ast.parse()` 只检语法树不检作用域绑定，导致 Cell 5 顶层 `def _drain_stderr(): nonlocal line_buf` 逃过 AST 检查在 Colab 现场报 `SyntaxError: no binding for nonlocal 'line_buf' found`。
+   - **根治**：改为可变状态字典 `err_state = {'buf': ''}`（零 `nonlocal`/`global`），以后检验 Notebook 代码单元统一改用 **`compile(code, '<cell>', 'exec')`** 做完整符号表编译校验。
+
+---
+
+#### 16.2 二代 L4 同卡首测战报（`Thymi-2` 120.94M vs 一代 `Thymi-100M-v1`）
+
+| 观测维度 | 一代 L4 基线 (`Thymi-100M-v1` · 100.4M · seq=512 · 16k词表) | 二代 L4 `bs=8×16` (`Thymi-2` · 120.94M · seq=2048 · 32k词表) | 二代 L4 `bs=16×8`（最终点火配置） | 对比结论 |
+|---|---|---|---|---|
+| **有效吞吐 (`tok/s`)** | `11.9k tok/s` | `32.5k tok/s` | **`33.0k tok/s`**（`7.95s/步`） | **2.77×**（叠加 4× 长上下文与 +20% 参数，有效算力输出约 **~3.7×**） |
+| **MFU 利用率** | `5.9%` | `19.5%` | **`19.8%`**（含 `seq=2048` 注意力 FLOPs 真实约 **`~27%`**） | **3.36×**，已逼近 L4 72W 功耗/300GB/s 带宽墙 |
+| **Padding 浪费** | `23.2%` | `0.0%` | **`0.0%`** | 彻底归零 |
+| **Data 等待占比** | `0.1%` | `0.1%` | **`0.0%`**（20GB `memmap` 零拷贝） | 零 I/O 瓶颈 |
+| **峰值显存 (`vram`)** | `11.7 GB`（`bs=32×512` OOM） | **`9.3 / 22.0 GB`** | **`17.0 / 22.0 GB`**（`ckpt_stride=0`） | Chunked CE + FlashAttn + Muon 显存压榨极强，无需重算稳跑 `16×8` |
+| **跨批等价实测** | — | step 10 `10.5115` / step 20 `10.4905` | step 10 **`10.5115`** / step 20 **`10.4905`** | 小数点后四位完全一致，随时可与 A100/G4 无缝接力 |
+
+- **最终点火配置**（已同步固化到 [colab_train.ipynb](file:///c:/Users/DELL/Desktop/LLM/Thymi-2/colab_train.ipynb)）：`opt=muon` + `sched=wsd` + `bs=16×8`（`262,144 tok/step`，共 `38,146` 步）+ `ckpt_stride=0` + `TQDM_DISABLE='1'` + 每 300 步双槽 `.bak` 断点 + 每 500 步固定 1,024 块 `val_bpb` 验证。
+
+
