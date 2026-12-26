@@ -587,3 +587,64 @@ $$\text{每步有效 Tokens} = \text{batch\_size} \times \text{accumulation\_ste
 - **最终点火配置**（已同步固化到 [colab_train.ipynb](file:///c:/Users/DELL/Desktop/LLM/Thymi-2/colab_train.ipynb)）：`opt=muon` + `sched=wsd` + `bs=16×8`（`262,144 tok/step`，共 `38,146` 步）+ `ckpt_stride=0` + `TQDM_DISABLE='1'` + 每 300 步双槽 `.bak` 断点 + 每 500 步固定 1,024 块 `val_bpb` 验证。
 
 
+---
+
+2026/12/26
+### 17. A100 接力狂飙实录、Drive 日志同步根治与现代后训练前两棒就绪
+
+#### 17.1 根治 Colab Drive 日志不随断点实时刷新的 FUSE 暗坑（`c2df29d`）
+- **现象**：昨晚 L4 跑训时，每 300 步 `ckpt/pretrain_last.pt` 都能立刻在 Google Drive 看到更新，但同在软链里的 `logs/train_pretrain.log` 和 `logs/metrics.jsonl` 一直停滞不刷新。
+- **根因**：Google Drive 的 FUSE 挂载（`drivefs`）只在文件句柄 **`close()`（触发 `FUSE_RELEASE`）** 时才会向云端提交上传；`atomic_save()` 每次写完立即关闭替换所以实时上云，而日志句柄此前全程常开不关，既看不到实时进展，遇强断还有丢日志风险。
+- **修复**：
+  - [tools/train_utils.py](file:///c:/Users/DELL/Desktop/LLM/Thymi-2/tools/train_utils.py)：将 `Tee.streams` 改为可变 `list` 并增加 `None`/`ValueError` 防护；新增 `sync_log_file()`（执行 `flush → os.fsync → close → append 重开` 主动触发 Drive FUSE 上传）。
+  - [train_pretrain.py](file:///c:/Users/DELL/Desktop/LLM/Thymi-2/train_pretrain.py) & [train_sft.py](file:///c:/Users/DELL/Desktop/LLM/Thymi-2/train_sft.py)：在每次存断点、开局验证、定期验证后调用 `sync_logs()`，让日志与断点同步实时落盘云端。
+
+---
+
+#### 17.2 L4 → A100-SXM4-40GB 无缝跨卡接力 & 压榨实测战报
+
+次日早上成功抢到 **NVIDIA A100-SXM4-40GB**，从昨晚 L4 留下的 `step 2,100` 真断点无缝续训。遵循**保持等效总批恒为 `128`（`262,144 tok/step`、`38,146` 总步数）**的跨卡续训铁律，将微批翻倍拉满为 **`bs=32×4`、`ckpt_stride=0`**，并将存断点间隔放宽至 `--save-interval 600` 避开高频 Drive I/O 拥堵：
+
+| 对比维度 | 二代 L4 (`bs=16×8`) | 二代 A100-40GB (`bs=32×4`) | 提升 / 说明 |
+|---|---|---|---|
+| **有效吞吐 (`tok/s`)** | `33.0k tok/s` (`7.95s/步`) | **`153.5k ~ 154.7k tok/s`**（`1.70s/步`） | **4.68×**（较一代 L4 `11.9k` 暴涨 **13.0×**！） |
+| **MFU 利用率** | `19.8%` | **`35.7% ~ 36.0%`**（含 `seq=2048` 注意力真实约 **`~50%`**） | 对 120M 小模型属顶级压榨 |
+| **峰值显存 (`vram`)** | `17.0 / 22.0 GB` | **`32.2 / 39.5 GB`**（81.5% 黄金水位） | 精准命中由 L4 实测线性外推的 `~32.4 GB` |
+| **瓶颈监控** | `data=0.0%`, `pad=0.0%` | **`data=0.1%`, `pad=0.0%`** | 全链路零等待、零填充浪费 |
+| **每 1B 语料 CU 成本** | `~2.1 CU/h ÷ 0.119B/h ≈ 17.7 CU/B` | **`9.59 CU/h ÷ 0.555B/h ≈ 17.3 CU/B`** | **A100 不仅快 4.7 倍，按每 B 语料算反而比 L4 还省算力点数！** |
+
+- **实时收敛里程碑（20:28 截屏记录）**：
+  - 已稳跑至 **`step 26,240 / 38,146`（`seen = 6.879B`）**，尚处于 `lr = 3.00e-04` 的 WSD 平台期（第 `32,424` 步才进入最后 15% 退火跳水期）；
+  - 训练 `loss` 已压至 **`2.54 ~ 2.57`（`ppl = 12.7 ~ 13.0`）**，梯度范数 `gnorm = 0.45`（`clip 0%`），曲线丝滑无抖动，预计次日凌晨 `~02:05` 跑满全量 **10B Tokens** 毕业（`177.24 CU` 刚好跑满 10B 并留出 ~12 CU 给后训练三件套）。
+- **信息论实测笔记：为什么第 2,500 步训练 `loss=3.18` 而验证 `val_loss=3.25`？**
+  - 并非过拟合（1 Epoch 预训练仅看了 6.5% 语料，每条样本只见过 1 次）；
+  - 核心根因在于压缩率差异：固定验证考卷 `val.bin` 平均 **`4.550 bytes/tok`**，略高于训练集大盘 **`4.457 bytes/tok`**（`+2.08%`）。在每字节信息熵 `bpb` 完全一致的前提下，单算 per-token loss 验证集天然高出：`3.18 × (4.550 / 4.457) = 3.246 ≈ 3.25`——这也直接印证了二代引入 **`val_bpb`** 做跨语料公平标尺的价值。
+
+---
+
+#### 17.3 告别一代“敷衍式后训练”：二代后训练 4 棒蓝图与前两棒落地
+
+复盘一代后训练短板（仅用 5 万条 2023 年机翻单轮 `alpaca-zh`，满屏翻译腔与 GPT 拒答模板，零多轮、零思考链、零偏好对齐与 RLVR），二代正式规划 **4 棒完整现代后训练流水线**：`现代双模 SFT` → `双模对话与 25 题固定评测台` → `免参考单模型 SimPO 偏好对齐` → `极简 GRPO 规则奖励强化学习（RLVR）`。今日趁 A100 炼底座，已亲手完成前两棒并全部通过单测与实网验证：
+
+1. **第一棒：现代中文双模思考 SFT 数据管线（[data/download_sft.py](file:///c:/Users/DELL/Desktop/LLM/Thymi-2/data/download_sft.py) & [tests/test_download_sft.py](file:///c:/Users/DELL/Desktop/LLM/Thymi-2/tests/test_download_sft.py)，`bfa4c2a`）**
+   - **实地摸底 HF 排掉 3 个深坑**：
+     - 排除 `gated: auto`（匿名 `401`）的 `BAAI/Infinity-Instruct`；
+     - 挖出 `opencsg/smoltalk-chinese` 仓库底下的隐藏宝藏——官方 `default` 配置只绑了 1 个文件（`advice-seeking.parquet`），实际藏着 **19 个按能力分类的原生多轮中文 Parquet（共 `1.03 GB`）**，遂改用 `fsspec + pyarrow.parquet.ParquetFile` 显式直读 10 个精选能力分片；
+     - 实测发现 `Magpie-Align/Magpie-Qwen2-Pro-200K-Chinese` 含 ~4% `unsafe` 样本，强制启用 `llama_guard_2 == "safe"` + `input_quality in ("good", "excellent")` 双筛。
+   - **5 源黄金配方（默认 10 万条，`98k` 训练 + `2k` 零泄露分层验证）**：
+     - **35% 慢思考核心**：`Congliu/Chinese-DeepSeek-R1-Distill-data-110k`（Apache-2.0，自带分离的 `reasoning_content` + `content` + `score >= 8`，92% `<= 1800 tok`）；
+     - **45% 现代中文多轮快答**：`opencsg/smoltalk-chinese` 10 大能力分片（日常闲聊 `everyday`、3 轮建议、百科问答、字数格式约束 `format-constrain`、总结、写作、代码、小学应用题 `math23k_zh_fixed`、推理、少量安全边界 `safe`）；
+     - **15% 人类校验地道中文**：`m-a-p/COIG-CQIA` 11 个简体非财报子集（去 AI 味）；
+     - **4% 精悍指令补充**：`Magpie-Qwen2-Pro-200K-Chinese` 高质安全精筛；
+     - **~1% 专属 `Thymi-2` 身份与防幻觉样本**：内置多场景快答/慢思考/多轮组合，根治自我介绍精神分裂与实时/虚构题瞎编；同时预留 **`--extra-sft`** 万能本地 JSONL 接口（兼容 4 种格式，留给后续灌入个人专业课笔记问答卡片）。
+   - **4 道洁癖护栏 & 实网验收**：拦截 8 控制符注入 + 精准正则清洗别家模型自称（不误杀科普里的 GPT/DeepSeek 讨论）+ 非标点复读拦截 + 真 32k 分词器 `<= 2048` 严格丢弃（绝不截断 `</think>` 与 `<|im_end|>`）+ 按首问去重键零泄露分层切分；单测抓出并修复 Python 3.14 `argparse` 帮文单 `%` 转义报错（`2% → 2%%`）；在 `la-vps-01` 完成全部 **14 个真实 HF 端点实网冒烟（`28.9s` 零报错，慢思考 `35.2%`、多轮 `27.5%`、均长 `749 tok`）**。
+
+2. **第二棒：双模思考对话终端 & 25 题固定统一考卷（[tools/chat.py](file:///c:/Users/DELL/Desktop/LLM/Thymi-2/tools/chat.py) & [tests/test_chat.py](file:///c:/Users/DELL/Desktop/LLM/Thymi-2/tests/test_chat.py)，`f31e37d`）**
+   - 与 `SFTDataset` 100% 逐 token 对齐（历史助手轮次折叠为空 `<think>\n\n</think>\n` 省窗口，超 2048 窗自动从最早问答平滑裁剪），兼容纯权重 `.pth` 与含 `model_cfg` / `_orig_mod.` 真断点 `.pt`；
+   - 支持交互式指令（`/think`、`/fast`、`/budget N` 硬刹车、`/temp`、`/system`、`/clear`、`/status`）、中文 UTF-8 累积解码零乱码逐字流式推理、纯预训练底座续写模式（`--base`）；
+   - 内置 **25 题 8 维毕业统一考卷（`--eval-suite`）**（自我认知、诚实防幻觉、格式字数约束、中小学算术/应用题、逻辑陷阱、摘要写作科普、入门编程、多轮记忆指代），自动输出 `.json` 档案与折叠思考区 `.md` 成绩单，并验证流式与 `ThymiModel.generate()` 贪心逐词 100% 一致。
+
+- **明日计划**：验收凌晨出炉的满血 **10B 预训练底座** → 用 `download_sft.py` 打包 10 万条现代双模 SFT 精粮并在 Colab 开跑 SFT → 用 `chat.py --eval-suite` 对比 Base vs SFT 成绩单 → 开启后训练第三棒 **`train_simpo.py`** 与第四棒 **`train_grpo.py`**！
+
+
+
