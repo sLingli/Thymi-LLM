@@ -8,22 +8,26 @@ from torch.utils.data import Sampler
 class Tee:
 
     def __init__(self, *streams):
-        self.streams = streams
+        self.streams = list(streams)
 
     def write(self, data):
         for i, s in enumerate(self.streams):
+            if s is None:
+                continue
             try:
                 s.write(data)
-            except OSError:
+            except (OSError, ValueError):
                 if i == 0:
                     raise
         return len(data)
 
     def flush(self):
         for i, s in enumerate(self.streams):
+            if s is None:
+                continue
             try:
                 s.flush()
-            except OSError:
+            except (OSError, ValueError):
                 if i == 0:
                     raise
 
@@ -31,6 +35,24 @@ class Tee:
         if self.streams:
             return getattr(self.streams[0], name)
         raise AttributeError(name)
+
+
+def sync_log_file(handle, path: str):
+    """flush + fsync + close + 以追加模式重开，主动触发 Google Drive FUSE 同步最新日志"""
+    if handle is not None:
+        try:
+            handle.flush()
+            os.fsync(handle.fileno())
+        except (OSError, ValueError):
+            pass
+        try:
+            handle.close()
+        except OSError:
+            pass
+    try:
+        return open(path, "a", encoding="utf-8", buffering=1)
+    except OSError:
+        return None
 
 class ResumableRandomSampler(Sampler):
 

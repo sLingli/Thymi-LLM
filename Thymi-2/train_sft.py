@@ -26,6 +26,7 @@ from tools.train_utils import (
     has_nonfinite_params,
     sanitize_json,
     setup_cuda_perf,
+    sync_log_file,
     unwrap_model,
 )
 
@@ -110,7 +111,10 @@ def run_sft(
 
     os.makedirs(log_dir, exist_ok=True)
     log_mode = "a" if cfg.resume else "w"
+    log_path = os.path.join(log_dir, "train_sft.log")
+    metrics_path = os.path.join(log_dir, "sft_metrics.jsonl")
     orig_stdout = sys.stdout
+    tee_stdout = None
     _log_file = None
     _metrics_file = None
 
@@ -119,13 +123,21 @@ def run_sft(
         if _metrics_file is not None:
             try:
                 _metrics_file.write(json.dumps(sanitize_json(record), ensure_ascii=False, allow_nan=False) + "\n")
-            except OSError:
+            except (OSError, ValueError):
                 pass
 
+    def sync_logs() -> None:
+        nonlocal _log_file, _metrics_file
+        _log_file = sync_log_file(_log_file, log_path)
+        if tee_stdout is not None and len(tee_stdout.streams) > 1:
+            tee_stdout.streams[1] = _log_file
+        _metrics_file = sync_log_file(_metrics_file, metrics_path)
+
     try:
-        _log_file = open(os.path.join(log_dir, "train_sft.log"), log_mode, encoding="utf-8", buffering=1)
-        _metrics_file = open(os.path.join(log_dir, "sft_metrics.jsonl"), log_mode, encoding="utf-8", buffering=1)
-        sys.stdout = Tee(orig_stdout, _log_file)
+        _log_file = open(log_path, log_mode, encoding="utf-8", buffering=1)
+        _metrics_file = open(metrics_path, log_mode, encoding="utf-8", buffering=1)
+        tee_stdout = Tee(orig_stdout, _log_file)
+        sys.stdout = tee_stdout
 
         # 1. 造原始模型 + Fused AdamW (1D/2D 分组)
         raw_model = ThymiModel(model_cfg).to(device)
@@ -237,6 +249,7 @@ def run_sft(
                 "samples_consumed": cur_samples, "elapsed_s": round(total_elapsed_s(), 1),
                 "save_s": round(save_s, 2),
             })
+            sync_logs()
 
         # 开局考一次 SFT 验证集（用 unwrap_model 防动态长度重编译）
         if val_loader is not None and global_step == 0:
@@ -248,6 +261,7 @@ def run_sft(
                 "val_ppl": round(v_ppl, 2), "val_s": round(v_s, 2),
                 "elapsed_s": round(total_elapsed_s(), 1),
             })
+            sync_logs()
 
         model.train()
         stop_early = False
@@ -401,6 +415,7 @@ def run_sft(
                                 best_val_loss = v_loss
                                 if not no_save and not has_nonfinite_params(unwrap_model(model)):
                                     atomic_save(unwrap_model(model).state_dict(), best_ckpt_path)
+                            sync_logs()
                             last_eval_step = global_step
                             did_pause = True
 
