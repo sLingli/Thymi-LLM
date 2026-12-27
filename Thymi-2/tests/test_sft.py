@@ -182,6 +182,38 @@ def test_sft_zero_mask_and_non_mult64_and_cli():
     print(f"✅ SFT 全 0 mask 跳过、非 64 倍数 seq_len 截断、ans_toks 梯度加权等价 (max_diff={max_diff:.2e}) 与 CLI 默认关 compile 全通过！")
 
 
+def test_length_bucket_sampler():
+    from tools.train_utils import ResumableLengthBucketSampler, ResumableRandomSampler
+    import random
+
+    rng = random.Random(0)
+    lengths = [rng.randint(60, 2000) for _ in range(515)]
+    bs = 8
+
+    # 1. 确定性与精确续训切片（0 重 0 漏）
+    s_full = list(ResumableLengthBucketSampler(lengths, batch_size=bs, seed=42, start_index=0))
+    assert len(s_full) == 515 and set(s_full) == set(range(515))
+    s_part = list(ResumableLengthBucketSampler(lengths, batch_size=bs, seed=42, start_index=64))
+    assert s_part == s_full[64:]
+
+    # 2. 对比随机拼批，分桶后平均批内 Padding 浪费应大幅下降
+    def calc_pad_ratio(order):
+        pad, tot = 0, 0
+        for i in range(0, (len(order) // bs) * bs, bs):
+            ls = [lengths[idx] for idx in order[i : i + bs]]
+            m = max(ls)
+            pad += sum(m - x for x in ls)
+            tot += m * bs
+        return pad / tot
+
+    rand_order = list(ResumableRandomSampler(len(lengths), seed=42))
+    rand_pad = calc_pad_ratio(rand_order)
+    bucket_pad = calc_pad_ratio(s_full)
+    assert bucket_pad < rand_pad * 0.25, f"长度分桶未显著降低 Padding: rand={rand_pad:.3f}, bucket={bucket_pad:.3f}"
+    print(f"✅ 长度分桶采样器通过！批内 Padding 浪费由 {rand_pad*100:.1f}% 暴降至 {bucket_pad*100:.1f}%（确定性续训 0 重 0 漏）")
+
+
 if __name__ == "__main__":
+    test_length_bucket_sampler()
     test_sft_and_resume()
     test_sft_zero_mask_and_non_mult64_and_cli()

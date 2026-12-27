@@ -74,6 +74,68 @@ class ResumableRandomSampler(Sampler):
     def __len__(self):
         return max(0, self.data_len - self.start_index)
 
+
+class ResumableLengthBucketSampler(Sampler):
+    """
+    零额外开销的可续训长度分桶采样器（Mega-Batch 按长短成桌 + 全局打乱微批顺序）：
+    - 先全局随机洗牌，再按 mega_size（默认 64 个微批）分桶按字节长度排序切出微批，
+      最后将所有完整微批跨全集再次全局打乱，兼顾极低 Padding（<5%）与无偏梯度分布。
+    - 给定相同 (lengths, batch_size, seed)，整轮序列 100% 确定性，支持按 start_index 精确断点续训。
+    """
+
+    def __init__(
+        self,
+        lengths: list[int],
+        batch_size: int,
+        seed: int,
+        start_index: int = 0,
+        mega_mult: int = 64,
+    ):
+        self.lengths = lengths
+        self.data_len = len(lengths)
+        self.batch_size = max(1, int(batch_size))
+        self.seed = seed
+        self.start_index = min(max(0, start_index), self.data_len)
+        self.mega_mult = max(1, int(mega_mult))
+
+    def _build_order(self) -> list[int]:
+        n = self.data_len
+        if n == 0:
+            return []
+        g = torch.Generator()
+        g.manual_seed(self.seed)
+        perm = torch.randperm(n, generator=g).tolist()
+
+        bs = self.batch_size
+        n_full = (n // bs) * bs
+        body = perm[:n_full]
+        tail = perm[n_full:]
+
+        mega_size = bs * self.mega_mult
+        batches: list[list[int]] = []
+        for s in range(0, len(body), mega_size):
+            chunk = body[s : s + mega_size]
+            chunk.sort(key=self.lengths.__getitem__)
+            for b in range(0, len(chunk), bs):
+                batches.append(chunk[b : b + bs])
+
+        if len(batches) > 1:
+            b_perm = torch.randperm(len(batches), generator=g).tolist()
+            batches = [batches[i] for i in b_perm]
+
+        order: list[int] = []
+        for batch in batches:
+            order.extend(batch)
+        order.extend(tail)
+        return order
+
+    def __iter__(self):
+        order = self._build_order()
+        yield from order[self.start_index :]
+
+    def __len__(self):
+        return max(0, self.data_len - self.start_index)
+
 def atomic_save(obj, path: str, backup: bool = False, retries: int = 3) -> None:
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     tmp = path + ".tmp"

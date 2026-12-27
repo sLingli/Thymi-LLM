@@ -69,8 +69,9 @@ class SFTDataset(Dataset):
         self._assistant_prefix_str = "<|im_start|>assistant\n"
         self._assistant_prefix_ids = self.tokenizer.encode(self._assistant_prefix_str).ids
 
-        # 仅记录非空 JSONL 行的起始字节偏移（不保留末尾 EOF 哨兵！）
+        # 仅记录非空 JSONL 行的起始字节偏移与行字节长度（零额外 I/O 支撑长度分桶，且不保留 EOF 哨兵！）
         self._offsets = []
+        self._byte_lens = []
         with open(data_path, "rb") as f:
             while True:
                 offset = f.tell()
@@ -79,7 +80,12 @@ class SFTDataset(Dataset):
                     break
                 if line.strip():
                     self._offsets.append(offset)
+                    self._byte_lens.append(len(line))
         self._total = len(self._offsets)
+
+    @property
+    def byte_lengths(self) -> list[int]:
+        return self._byte_lens
 
     def __len__(self):
         return self._total
